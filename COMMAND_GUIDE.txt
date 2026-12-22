@@ -1,0 +1,173 @@
+
+================================================================================
+VLLM AVX1 BACKPORT - COMMAND GUIDE
+================================================================================
+
+This guide provides all commands needed to test, build, and use the AVX1 backport.
+
+================================================================================
+PREREQUISITES:
+================================================================================
+
+1. Install PyTorch (required for vLLM):
+   pip3 install torch --index-url https://download.pytorch.org/whl/cpu
+
+2. Install build dependencies:
+   sudo apt-get install build-essential cmake python3-dev
+
+3. Verify your CPU supports AVX but not AVX2:
+   lscpu | grep -E "avx|avx2"
+   # Should show 'avx' but NOT 'avx2'
+
+================================================================================
+BUILDING THE AVX1 BACKPORT:
+================================================================================
+
+Option 1: Use the test script (recommended for first try):
+   cd ~/vllm-avx1
+   bash test_avx1_build.sh
+
+Option 2: Manual build with AVX-only flags:
+   cd ~/vllm-avx1
+   
+   # Set compiler flags for AVX-only (no AVX2)
+   export CXXFLAGS="-mavx -O2 -fPIC"
+   export CFLAGS="-mavx -O2 -fPIC"
+   
+   # Build with pip
+   pip3 install -e .
+   
+   # Or build extensions only
+   python3 setup.py build_ext --inplace
+
+Option 3: Build specific AVX1 variant:
+   cd ~/vllm-avx1
+   python3 setup.py build_ext --inplace --avx1
+
+================================================================================
+TESTING THE BUILD:
+================================================================================
+
+1. Check if compilation succeeded:
+   ls -lh vllm/_C*.so
+   
+   Should see:
+   - _C.abi3.so (main)
+   - _C_AVX1.abi3.so (AVX-only variant)
+   - Possibly _C_AVX2.abi3.so (if AVX2 detected)
+
+2. Test import:
+   python3 -c "import vllm; print(vllm.__version__)"
+
+3. Check CPU detection:
+   python3 -c "from vllm.platforms.cpu import Platform; print(Platform.get_cpu_architecture())"
+
+4. Run a simple test:
+   python3 -c "
+   import torch
+   from vllm import LLM, SamplingParams
+   
+   # Simple test (may be slow on AVX-only)
+   llm = LLM(model='gpt2', device='cpu')
+   outputs = llm.generate(['Hello'], SamplingParams(max_tokens=10))
+   print(outputs[0].outputs[0].text)
+   "
+
+================================================================================
+RUNNING VLLM WITH AVX1:
+================================================================================
+
+1. Start a server:
+   python3 -m vllm.entrypoints.openai.api_server      --model gpt2      --device cpu      --host 0.0.0.0      --port 8000
+
+2. Test with curl:
+   curl http://localhost:8000/v1/completions      -H "Content-Type: application/json"      -d '{"model": "gpt2", "prompt": "Hello", "max_tokens": 50}'
+
+3. Or use Python client:
+   from openai import OpenAI
+   
+   client = OpenAI(base_url="http://localhost:8000/v1", api_key="not-needed")
+   
+   response = client.completions.create(
+       model="gpt2",
+       prompt="Hello",
+       max_tokens=50
+   )
+   print(response.choices[0].text)
+
+================================================================================
+BENCHMARKING PERFORMANCE:
+================================================================================
+
+1. Compare AVX-only vs scalar:
+   
+   # Build with scalar fallback (force no AVX)
+   export CXXFLAGS="-O2 -fPIC"  # No -mavx flag
+   pip3 install -e .
+   
+   # Run benchmark
+   python3 -m vllm.entrypoints.openai.api_server --model gpt2 --device cpu
+   
+   # Test with ab or wrk
+   ab -n 100 -c 10 http://localhost:8000/v1/completions
+   
+   # Repeat with AVX build and compare
+
+2. Use vLLM's built-in benchmarking:
+   python3 benchmarks/benchmark_serving.py      --backend vllm      --model gpt2      --num-prompts 100
+
+================================================================================
+TROUBLESHOOTING:
+================================================================================
+
+If build fails with "AVX2 must be supported":
+   - Check that cpu_types.hpp was modified correctly
+   - Verify CXXFLAGS includes -mavx but NOT -mavx2
+   - Try: grep -n "AVX2" csrc/cpu/cpu_types_x86.hpp
+
+If import fails with "_C_AVX1 not found":
+   - Check that setup.py was modified to include _C_AVX1
+   - Rebuild: python3 setup.py clean && python3 setup.py build_ext --inplace
+
+If performance is very slow:
+   - This is expected with AVX-only (10-50x slower than AVX2)
+   - Consider using llama.cpp instead for better performance
+   - Or use GPU inference if available
+
+If you want to test on a system WITH AVX2:
+   - The code will automatically use the optimized AVX2 path
+   - No special flags needed
+   - Should perform normally
+
+================================================================================
+ALTERNATIVE: USING LLAMA.CPP INSTEAD:
+================================================================================
+
+For better performance on AVX-only CPUs, llama.cpp is already optimized:
+
+1. Build llama.cpp (already done in ~/llama.cpp):
+   cd ~/llama.cpp/build/bin
+   
+2. Run inference:
+   ./llama-cli -m /path/to/model.gguf -ngl 99 --threads 20 -p "Hello" -n 50
+
+3. Or run server:
+   ./llama-server -m /path/to/model.gguf --port 8080
+
+llama.cpp typically performs 2-5x better than vLLM on AVX-only CPUs.
+
+================================================================================
+CLEANUP AND RESET:
+================================================================================
+
+To remove the AVX1 backport and return to original vLLM:
+   cd ~/vllm-avx1
+   git checkout .  # Revert all changes
+   rm -f csrc/cpu/cpu_types_avx.hpp csrc/cpu/sleef_compat.hpp
+   rm -f AVX1_*.md FINAL_STATUS_REPORT.txt VERIFICATION_CHECKLIST.txt
+
+To use original vLLM:
+   cd ~/vllm
+   pip3 install -e .
+
+================================================================================

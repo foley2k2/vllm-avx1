@@ -1,0 +1,89 @@
+diff --git a/vllm/_pure_torch_ops.py b/vllm/_pure_torch_ops.py
+new file mode 100644
+index 0000000000..458102c1ac
+--- /dev/null
++++ b/vllm/_pure_torch_ops.py
+@@ -0,0 +1,83 @@
++
++"""
++Pure-PyTorch replacements for vLLM C extension operations
++This allows vLLM to run on AVX-only CPUs without compiled kernels
++"""
++
++import torch
++import torch.nn.functional as F
++
++# Critical operations for text inference
++def rms_norm(input, weight, epsilon=1e-6):
++    """Pure PyTorch RMS normalization"""
++    variance = input.pow(2).mean(-1, keepdim=True)
++    input = input * torch.rsqrt(variance + epsilon)
++    return weight * input
++
++def rotary_embedding(tokens, cos_sin_cache, is_neox=False):
++    """Pure PyTorch rotary embedding"""
++    batch_size, seq_len, hidden_dim = tokens.shape
++    rot_dim = cos_sin_cache.shape[-1] if len(cos_sin_cache.shape) > 1 else cos_sin_cache.shape[0]
++    
++    # Split into rotated and non-rotated parts
++    x_rot = tokens[..., :rot_dim]
++    x_pass = tokens[..., rot_dim:]
++    
++    # Apply rotation
++    if len(cos_sin_cache.shape) > 1:
++        cos, sin = cos_sin_cache[:seq_len].unbind(-1)
++    else:
++        cos, sin = cos_sin_cache.unbind(-1)
++    
++    x1, x2 = x_rot.chunk(2, dim=-1)
++    x_rotated = torch.cat([
++        x1 * cos - x2 * sin,
++        x1 * sin + x2 * cos
++    ], dim=-1)
++    
++    return torch.cat([x_rotated, x_pass], dim=-1)
++
++def silu_and_mul(x, y):
++    """Pure PyTorch SiLU activation with multiplication"""
++    return F.silu(x) * y
++
++# Stub implementations for other operations (will raise NotImplementedError if called)
++def _not_implemented(op_name):
++    def stub(*args, **kwargs):
++        raise NotImplementedError(
++            f"Operation '{op_name}' is not available in pure-PyTorch mode. "
++            "This operation requires C extensions with AVX2 support."
++        )
++    return stub
++
++# Create stubs for all other operations
++other_ops = [
++    'awq_gemm', 'gptq_gemm', 'marlin_gemm',  # Quantization
++    'nms', 'roi_align',  # Vision
++    'apply_repetition_penalties_', 'biased_topk_cpu',  # Sampling
++]
++
++for op in other_ops:
++    globals()[op] = _not_implemented(op)
++
++# Register these with torch.ops._C if it exists
++def register_replacements():
++    """Register pure-PyTorch replacements with torch.ops._C"""
++    if hasattr(torch.ops, '_C'):
++        # Try to register rms_norm
++        if not hasattr(torch.ops._C, 'rms_norm'):
++            torch.ops._C.rms_norm = rms_norm
++        
++        # Try to register rotary_embedding
++        if not hasattr(torch.ops._C, 'rotary_embedding'):
++            torch.ops._C.rotary_embedding = rotary_embedding
++        
++        # Try to register silu_and_mul
++        if not hasattr(torch.ops._C, 'silu_and_mul'):
++            torch.ops._C.silu_and_mul = silu_and_mul
++        
++        return True
++    return False
++
++# Auto-register on import
++register_replacements()

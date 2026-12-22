@@ -1,0 +1,12 @@
+diff --git a/csrc/cpu/topk_topp_exact.cpp b/csrc/cpu/topk_topp_exact.cpp
+index 0d82480ccf..b0725efd7b 100644
+--- a/csrc/cpu/topk_topp_exact.cpp
++++ b/csrc/cpu/topk_topp_exact.cpp
+@@ -32,6 +32,7 @@
+ #include <ATen/cpu/vec/vec.h>
+ 
+ #include "cpu_types.hpp"
++#include "sleef_compat.hpp"
+ 
+ #include <omp.h>
+ 

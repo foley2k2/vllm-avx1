@@ -6,7 +6,7 @@
 
 #include "quantization/vectorization.cuh"
 // TODO(luka/varun):refactor common.cuh to use this file instead
-#include "quantization/w8a8/fp8/common.cuh"
+#include "quantization/fp8/common.cuh"
 
 namespace vllm {
 
@@ -21,13 +21,7 @@ static __device__ __forceinline__ int8_t float_to_int8_rn(float const x) {
   // round
   float dst = std::nearbyint(x);
   // saturate
-
-  // See https://github.com/pytorch/pytorch/issues/127666
-  // See https://github.com/llvm/llvm-project/issues/95183
-  // hip-clang std::clamp __glibcxx_assert_fail host function when building on
-  // Arch/gcc14. The following replaces std::clamp usage with similar logic
-  // dst = std::clamp(dst, i8_min, i8_max);
-  dst = (dst < i8_min) ? i8_min : (dst > i8_max) ? i8_max : dst;
+  dst = std::clamp(dst, i8_min, i8_max);
   return static_cast<int8_t>(dst);
 #else
   // CUDA path
@@ -59,16 +53,6 @@ struct ScaledQuant<
       return float_to_int8_rn(x / scale);
     }
   }
-
-  template <int N>
-  static __device__ __forceinline__ void quant_vec_fn(quant_type_t* dst,
-                                                      const float* x,
-                                                      float const scale) {
-#pragma unroll
-    for (int i = 0; i < N; ++i) {
-      dst[i] = quant_fn(x[i], scale);
-    }
-  }
 };
 
 template <typename quant_type_t, bool is_scale_inverted>
@@ -84,21 +68,17 @@ struct ScaledQuant<quant_type_t, is_scale_inverted,
       return float_to_fp8<quant_type_t>(x / scale);
     }
   }
-
-  template <int N>
-  static __device__ __forceinline__ void quant_vec_fn(quant_type_t* dst,
-                                                      const float* x,
-                                                      float const scale) {
-#if VLLM_FP8_CVT_X2
-    scaled_fp8_conversion_vec<is_scale_inverted, quant_type_t, N>(dst, x,
-                                                                  scale);
-#else
-  #pragma unroll
-    for (int i = 0; i < N; ++i) {
-      dst[i] = quant_fn(x[i], scale);
-    }
-#endif
-  }
 };
+
+template <typename scalar_t, typename quant_type_t, bool is_scale_inverted>
+__device__ void scaled_quant_conversion(quant_type_t* __restrict__ output,
+                                        scalar_t const* __restrict__ input,
+                                        float const scale, int const tid,
+                                        int const num_elements,
+                                        int const step) {
+  for (int i = tid; i < num_elements; i += step) {
+    output[i] = ScaledQuant<quant_type_t, is_scale_inverted>(input[i], scale);
+  }
+}
 
 }  // namespace vllm

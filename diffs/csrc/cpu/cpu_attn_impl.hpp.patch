@@ -1,0 +1,28 @@
+diff --git a/csrc/cpu/cpu_attn_impl.hpp b/csrc/cpu/cpu_attn_impl.hpp
+index 1ad88bd58d..9df19e4013 100644
+--- a/csrc/cpu/cpu_attn_impl.hpp
++++ b/csrc/cpu/cpu_attn_impl.hpp
+@@ -12,6 +12,23 @@
+ #include "cpu/cpu_arch_macros.h"
+ #include "cpu/utils.hpp"
+ 
++// Add torch includes for scalar fallback
++#ifdef VLLM_FORCE_SCALAR
++#include <torch/torch.h>
++#endif
++
++// Scalar fallback: simple loop unrolling stub in global vec_op namespace
++#ifdef VLLM_FORCE_SCALAR
++namespace vec_op {
++template <typename T, T count, typename F>
++constexpr void unroll_loop(F&& f) {
++  for (T i = 0; i < count; ++i) {
++    f(i);
++  }
++}
++}  // namespace vec_op
++#endif
++
+ namespace cpu_attention {
+ enum class ISA { AMX, VEC, VEC16, NEON, VXE, RVV, VSX, AMX_FP8 };
+ 

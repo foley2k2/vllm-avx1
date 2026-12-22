@@ -1,50 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from typing import Iterable, Set, Tuple
 
 import torch
 import torch.nn as nn
 from transformers import LlamaConfig
 
-from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
-from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.config import ModelConfig
+from vllm.logger import init_logger
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from vllm.model_executor.models.llama import (
-    LlamaDecoderLayer as BaseLlamaDecoderLayer,
-)
-from vllm.model_executor.models.llama import LlamaForCausalLM
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding)
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.llama import (LlamaDecoderLayer,
+                                              LlamaForCausalLM)
 
-from .utils import (
-    AutoWeightsLoader,
-    WeightsMapper,
-    get_draft_quant_config,
-    maybe_prefix,
-    process_eagle_weight,
-)
+from .utils import AutoWeightsLoader, maybe_prefix
 
-if TYPE_CHECKING:
-
-    class _EagleLlamaForCausalLMBase(nn.Module):
-        pass
-
-else:
-    _EagleLlamaForCausalLMBase = LlamaForCausalLM
+logger = init_logger(__name__)
 
 
-class LlamaDecoderLayer(BaseLlamaDecoderLayer):
+class LlamaDecoderLayer(LlamaDecoderLayer):
+
     def __init__(
         self,
-        vllm_config: VllmConfig,
+        config: LlamaConfig,
         disable_input_layernorm: bool,
         prefix: str = "",
-        config: LlamaConfig | None = None,
     ) -> None:
-        super().__init__(vllm_config, prefix=prefix, config=config)
+        super().__init__(config, prefix=prefix)
 
         # Skip the input_layernorm
         # https://github.com/SafeAILab/EAGLE/blob/35c78f6cdc19a73e05cf5c330b4c358dad970c6a/eagle/model/cnets.py#L427
@@ -52,69 +36,34 @@ class LlamaDecoderLayer(BaseLlamaDecoderLayer):
             del self.input_layernorm
             self.input_layernorm = nn.Identity()
 
-    def get_quant_config(self, vllm_config: VllmConfig) -> QuantizationConfig | None:
-        """Use drafter's quantization config instead of verifier's."""
-        return get_draft_quant_config(vllm_config)
 
-
-@support_torch_compile
 class LlamaModel(nn.Module):
-    hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_stacked={
-            # weight_name: (param_name, shard_id)
-            ".q_proj": (".qkv_proj", "q"),
-            ".k_proj": (".qkv_proj", "k"),
-            ".v_proj": (".qkv_proj", "v"),
-            ".gate_proj": (".gate_up_proj", 0),
-            ".up_proj": (".gate_up_proj", 1),
-        }
-    )
 
     def __init__(
         self,
         *,
-        vllm_config: VllmConfig,
-        prefix: str = "",
+        model_config: ModelConfig,
         start_layer_id: int = 0,
+        prefix: str = "",
     ) -> None:
         super().__init__()
-        speculative_config = vllm_config.speculative_config
-        assert speculative_config is not None
-        self.config = speculative_config.draft_model_config.hf_config
+        self.config = model_config.hf_config
         self.vocab_size = self.config.vocab_size
-
-        # Get drafter's quantization config
-        self.quant_config = get_draft_quant_config(vllm_config)
-
         self.embed_tokens = VocabParallelEmbedding(
             self.config.vocab_size,
             self.config.hidden_size,
             prefix=maybe_prefix(prefix, "embed_tokens"),
         )
-
-        self.layers = nn.ModuleList(
-            [
-                LlamaDecoderLayer(
-                    vllm_config,
-                    i == 0,
-                    prefix=maybe_prefix(prefix, f"layers.{i + start_layer_id}"),
-                    config=self.config,
-                )
-                for i in range(self.config.num_hidden_layers)
-            ]
-        )
-        self.fc = ReplicatedLinear(
-            input_size=self.config.hidden_size * 2,
-            output_size=self.config.hidden_size,
-            bias=False,
-            params_dtype=vllm_config.model_config.dtype,
-            quant_config=self.quant_config,
-            prefix=maybe_prefix(prefix, "fc"),
-            return_bias=False,
-        )
-
-    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
+        self.layers = nn.ModuleList([
+            LlamaDecoderLayer(
+                self.config,
+                i == 0,
+                prefix=maybe_prefix(prefix, f"layers.{i + start_layer_id}"),
+            ) for i in range(self.config.num_hidden_layers)
+        ])
+        self.fc = torch.nn.Linear(self.config.hidden_size * 2,
+                                  self.config.hidden_size,
+                                  bias=False)
 
     def forward(
         self,
@@ -123,9 +72,11 @@ class LlamaModel(nn.Module):
         hidden_states: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         input_embeds = self.embed_tokens(input_ids)
-        hidden_states = self.fc(torch.cat((input_embeds, hidden_states), dim=-1))
+        hidden_states = self.fc(
+            torch.cat((input_embeds, hidden_states), dim=-1))
         residual = None
-        for layer in self.layers:
+        for i in range(len(self.layers)):
+            layer = self.layers[i]
             hidden_states, residual = layer(
                 positions,
                 hidden_states,
@@ -134,57 +85,68 @@ class LlamaModel(nn.Module):
         hidden_states = hidden_states + residual
         return hidden_states, hidden_states
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+    def load_weights(self, weights: Iterable[Tuple[str,
+                                                   torch.Tensor]]) -> Set[str]:
+        stacked_params_mapping = [
+            # (param_name, shard_name, shard_id)
+            (".qkv_proj", ".q_proj", "q"),
+            (".qkv_proj", ".k_proj", "k"),
+            (".qkv_proj", ".v_proj", "v"),
+            (".gate_up_proj", ".gate_proj", 0),
+            (".gate_up_proj", ".up_proj", 1),
+        ]
+        params_dict = dict(self.named_parameters())
+        loaded_params: Set[str] = set()
+        for name, loaded_weight in weights:
+            for param_name, weight_name, shard_id in stacked_params_mapping:
+                if weight_name not in name:
+                    continue
+                name = name.replace(weight_name, param_name)
+                param = params_dict[name]
+                weight_loader = param.weight_loader
+                weight_loader(param, loaded_weight, shard_id)
+                break
+            else:
+                param = params_dict[name]
+                weight_loader = getattr(param, "weight_loader",
+                                        default_weight_loader)
+                weight_loader(param, loaded_weight)
+            loaded_params.add(name)
+        return loaded_params
 
 
-class EagleLlamaForCausalLM(_EagleLlamaForCausalLMBase):
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+class EagleLlamaForCausalLM(LlamaForCausalLM):
+
+    def __init__(self, *, model_config: ModelConfig, start_layer_id: int = 0):
         nn.Module.__init__(self)
-        speculative_config = vllm_config.speculative_config
-        assert speculative_config is not None
-        self.config = speculative_config.draft_model_config.hf_config
-        # Ensure draft_vocab_size is set
-        # default to the base vocab size when absent
-        if getattr(self.config, "draft_vocab_size", None) is None:
-            base_vocab_size = getattr(self.config, "vocab_size", None)
-            self.config.draft_vocab_size = base_vocab_size
-        target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
-        self.model = LlamaModel(
-            vllm_config=vllm_config,
-            prefix=maybe_prefix(prefix, "model"),
-            start_layer_id=target_layer_num,
-        )
+        self.config = model_config.hf_config
+        self.model = LlamaModel(model_config=model_config,
+                                start_layer_id=start_layer_id,
+                                prefix="model")
 
         logit_scale = getattr(self.config, "logit_scale", 1.0)
-        self.logits_processor = LogitsProcessor(
-            self.config.vocab_size, scale=logit_scale
-        )
-
-    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.model.embed_input_ids(input_ids)
+        self.logits_processor = LogitsProcessor(self.config.vocab_size,
+                                                scale=logit_scale)
 
     def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
-        inputs_embeds: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if inputs_embeds is not None:
-            raise NotImplementedError(
-                f"{type(self).__name__} does not support multimodal inputs yet."
-            )
         return self.model(input_ids, positions, hidden_states)
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
-        def transform(inputs):
-            name, loaded_weight = inputs
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        loader = AutoWeightsLoader(
+            self,
+            skip_prefixes=(["lm_head."]
+                           if self.config.tie_word_embeddings else None),
+        )
+
+        model_weights = {}
+        for name, loaded_weight in weights:
             if "lm_head" not in name:
                 name = "model." + name
-            process_eagle_weight(self, name)
-            return name, loaded_weight
+            model_weights[name] = loaded_weight
 
-        loader = AutoWeightsLoader(self)
-        loader.load_weights(map(transform, weights))
+        loader.load_weights(model_weights.items())

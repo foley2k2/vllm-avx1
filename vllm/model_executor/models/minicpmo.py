@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 # Adapted from
 # https://github.com/huggingface/transformers/blob/v4.28.0/src/transformers/models/llama/modeling_llama.py
@@ -23,235 +22,89 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Inference-only MiniCPM-O model compatible with HuggingFace weights."""
-
-import os
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias
+from collections.abc import Iterable, Mapping, Sequence
+from typing import (Any, Callable, Literal, Optional, Set, Tuple, TypedDict,
+                    Union)
 
 import torch
 from torch import nn
 from transformers import BatchFeature
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.whisper.modeling_whisper import (
-    ACT2FN,
-    WhisperAttention,
-    WhisperConfig,
-    WhisperEncoder,
-)
+    ACT2FN, WHISPER_ATTENTION_CLASSES, WhisperConfig, WhisperEncoder)
 
 from vllm.config import VllmConfig
-from vllm.config.multimodal import MultiModalDummyOptions
-from vllm.inputs import ModalityData, MultiModalDataDict
-from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalKwargsItems
-from vllm.multimodal.inputs import (
-    MultiModalFieldConfig,
-    NestedTensors,
-)
-from vllm.multimodal.parse import (
-    AudioItem,
-    AudioProcessorItems,
-    DictEmbeddingItems,
-    ModalityDataItems,
-    MultiModalDataItems,
-)
-from vllm.multimodal.processing import (
-    PromptReplacement,
-    PromptUpdate,
-    PromptUpdateDetails,
-    cached_encode,
-)
-from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalKwargs
+from vllm.multimodal.inputs import (MultiModalDataDict, MultiModalFieldConfig,
+                                    NestedTensors)
+from vllm.multimodal.parse import (AudioItem, AudioProcessorItems,
+                                   DictEmbeddingItems, ModalityData,
+                                   ModalityDataItems, MultiModalDataItems,
+                                   MultiModalDataParser)
+from vllm.multimodal.processing import (PromptReplacement, PromptUpdate,
+                                        PromptUpdateDetails)
 
-from .minicpmv import (
-    _MAX_FRAMES_PER_VIDEO,
-    MiniCPMV2_6,
-    MiniCPMV4_5,
-    MiniCPMVBaseModel,
-    MiniCPMVDummyInputsBuilder,
-    MiniCPMVImageEmbeddingInputs,
-    MiniCPMVImagePixelInputs,
-    MiniCPMVMultiModalDataParser,
-    MiniCPMVMultiModalInputs,
-    MiniCPMVMultiModalProcessor,
-    MiniCPMVProcessingInfo,
-    _minicpmv_field_config,
-)
-from .utils import (
-    AutoWeightsLoader,
-    WeightsMapper,
-    cast_overflow_tensors,
-    maybe_prefix,
-)
+from .minicpmv import (_MAX_FRAMES_PER_VIDEO, MiniCPMV2_6,
+                       MiniCPMVDummyInputsBuilder,
+                       MiniCPMVMultiModalDataParser,
+                       MiniCPMVMultiModalProcessor, MiniCPMVProcessingInfo,
+                       _minicpmv_field_config)
+from .utils import (AutoWeightsLoader, cast_overflow_tensors, flatten_bn,
+                    maybe_prefix)
 
 CPU_DEVICE = torch.device("cpu")
 
-if TYPE_CHECKING:
-    from vllm.transformers_utils.processors.minicpmo import MiniCPMOProcessor
 
-if os.getenv("USE_FLAGOS") == "1":
-    import flag_gems
-
-    FLAG_GEMS_CONFIG = [
-        "sort",
-        "sort_stable",
-        "layer_norm",
-        "clamp_",
-        "cos",
-        "embedding",
-        "exp",
-        "exponential_",
-        "full",
-        "gather",
-        "gelu",
-        "index",
-        "le",
-        "lt",
-        "lt_scalar",
-        "masked_fill_",
-        "max",
-        "ones",
-        "pow_scalar",
-        "prod_dim",
-        "rand_like",
-        "reciprocal",
-        "repeat",
-        "scatter",
-        "scatter_",
-        "sin",
-        "sub",
-        "true_divide",
-        "true_divide_",
-        "uniform_",
-        "where_scalar_self",
-        "where_self_out",
-        "zeros",
-        "zeros_like",
-    ]
-    flag_gems.only_enable(record=False, include=FLAG_GEMS_CONFIG)
-
-
-class MiniCPMOAudioFeatureInputs(TensorSchema):
-    """Dimensions:
-    - bns: Batch size * number of audios * number of slices
-    - bn: Batch size * number of audios
-    - c: Number of channels
-    - l: Length
-    - s: Number of slices
+class MiniCPMOAudioFeatureInputs(TypedDict):
+    type: Literal["audio_features"]
+    audio_features: Union[torch.Tensor, list[torch.Tensor]]
     """
-
-    type: Literal["audio_features"] = "audio_features"
-
-    audio_features: Annotated[
-        torch.Tensor | list[torch.Tensor],
-        TensorShape("bns", "c", "l", dynamic_dims={"l"}),
-    ]
-    """
+    Shape: `(batch_size * num_audios * num_slices, num_channels, length)`
     Slice here means chunk. Audio that is too long will be split into slices,
-    which is the same as image. Padding is used therefore `audio_features` is 
-    `torch.Tensor`.
+    which is the same as image.
+    Padding is used therefore `audio_features` is `torch.Tensor`.
     """
 
-    audio_feature_lens: Annotated[
-        torch.Tensor | list[torch.Tensor],
-        TensorShape("bn", "s"),
-    ]
+    audio_feature_lens: Union[torch.Tensor, list[torch.Tensor]]
     """
+    Shape: `(batch_size * num_audios, num_slices)`
+
     This should be feature length of each audio slice, 
     which equals to `audio_features.shape[-1]`
     """
 
 
-class MiniCPMOAudioEmbeddingInputs(TensorSchema):
-    """Dimensions:
-        - bn: Batch size * number of audios
-        - s: Number of slices
-        - h: Hidden size (must match language model backbone)
+class MiniCPMOAudioEmbeddingInputs(TypedDict):
+    type: Literal["audio_embeds"]
+    audio_embeds: Union[torch.Tensor, list[torch.Tensor]]
+    """
+    Shape: `(batch_size * num_audios, num_slices, hidden_size)`
 
+    `hidden_size` must match the hidden size of language model backbone.
+    instead of a batched tensor.
     Length of each slice may vary, so pass it as a list.
     """
 
-    type: Literal["audio_embeds"] = "audio_embeds"
 
-    audio_embeds: Annotated[
-        torch.Tensor | list[torch.Tensor],
-        TensorShape("bn", "s", "h", dynamic_dims={"s"}),
-    ]
-
-
-MiniCPMOAudioInputs: TypeAlias = (
-    MiniCPMOAudioFeatureInputs | MiniCPMOAudioEmbeddingInputs
-)
-
-
-class MiniCPMOMultiModalInputs(MiniCPMVMultiModalInputs, total=False):
-    audios: MiniCPMOAudioInputs | None
+MiniCPMOAudioInputs = Union[MiniCPMOAudioFeatureInputs,
+                            MiniCPMOAudioEmbeddingInputs]
 
 
 def _minicpmo_field_config(hf_inputs: Mapping[str, torch.Tensor]):
-    audio_features = hf_inputs.get("audio_features")
-    audio_feature_lens = hf_inputs.get("audio_feature_lens")
-
-    # For multi-chunk audio (>30s), audio_features has one item per chunk
-    # (total_chunks) while audio_feature_lens has one item per audio (N).
-    # Use flat to group audio_features by audio so both fields
-    # share the same batch size (N).
-    audio_features_cfg = MultiModalFieldConfig.batched("audio")
-
-    if audio_features is not None and audio_feature_lens is not None:
-        num_features = (
-            len(audio_features)
-            if isinstance(audio_features, (list, tuple))
-            else audio_features.shape[0]
-        )
-        num_audios = (
-            len(audio_feature_lens)
-            if isinstance(audio_feature_lens, (list, tuple))
-            else audio_feature_lens.shape[0]
-        )
-
-        if num_features > num_audios:
-            # Compute the number of chunks belonging to each audio
-            chunks_per_audio: list[int] = []
-            for lens in audio_feature_lens:
-                if isinstance(lens, torch.Tensor):
-                    chunks_per_audio.append(lens.numel())
-                else:
-                    chunks_per_audio.append(1)
-
-            # When audio_feature_lens is padded (e.g. from batched HF
-            # processor output), numel() over-counts.  Fall back to
-            # counting non-zero entries so the sizes sum to num_features.
-            if sum(chunks_per_audio) != num_features:
-                chunks_per_audio = []
-                for lens in audio_feature_lens:
-                    if isinstance(lens, torch.Tensor):
-                        n = int((lens != 0).sum())
-                        chunks_per_audio.append(max(n, 1))
-                    else:
-                        chunks_per_audio.append(1)
-
-            # Use flat (not flat_from_sizes) because audio_features
-            # is list[Tensor] with variable-length chunks (post-unpad).
-            slice_idxs = [0]
-            for n in chunks_per_audio:
-                slice_idxs.append(slice_idxs[-1] + n)
-            audio_features_cfg = MultiModalFieldConfig.flat(
-                "audio",
-                [
-                    slice(slice_idxs[i], slice_idxs[i + 1])
-                    for i in range(len(chunks_per_audio))
-                ],
-            )
+    audio_features = hf_inputs.get("audio_features", torch.empty(0))
+    num_audios = len(audio_features)
 
     return dict(
         **_minicpmv_field_config(hf_inputs),
-        audio_features=audio_features_cfg,
+        audio_features=MultiModalFieldConfig.batched("audio"),
         audio_feature_lens=MultiModalFieldConfig.batched("audio"),
         audio_embeds=MultiModalFieldConfig.batched("audio"),
+        audio_token_id=MultiModalFieldConfig.shared("audio", num_audios),
     )
 
 
 class MiniCPMOAudioEmbeddingItems(DictEmbeddingItems):
+
     def __init__(
         self,
         data: Mapping[str, torch.Tensor],
@@ -269,10 +122,11 @@ class MiniCPMOAudioEmbeddingItems(DictEmbeddingItems):
 
 
 class MiniCPMOMultiModalDataParser(MiniCPMVMultiModalDataParser):
+
     def _parse_audio_data(
         self,
-        data: dict[str, torch.Tensor] | ModalityData[AudioItem],
-    ) -> ModalityDataItems[Any, Any] | None:
+        data: Union[dict[str, torch.Tensor], ModalityData[AudioItem]],
+    ) -> Optional[ModalityDataItems[Any, Any]]:
         if isinstance(data, dict):
             return MiniCPMOAudioEmbeddingItems(
                 data,
@@ -285,45 +139,7 @@ class MiniCPMOMultiModalDataParser(MiniCPMVMultiModalDataParser):
 class MiniCPMOProcessingInfo(MiniCPMVProcessingInfo):
     audio_pattern = "(<audio>./</audio>)"
 
-    def get_hf_processor(self, **kwargs: object) -> "MiniCPMOProcessor":
-        """Get vendored MiniCPMOProcessor for multimodal (image+audio) inputs.
-
-        Creates a vendored processor that uses the checkpoint-specific HF image
-        processor, feature extractor, and tokenizer; applies the correct audio
-        pooling configuration; and converts numpy arrays in the image processor
-        to lists for serialization compatibility. The returned processor is
-        compatible with Transformers v5.
-        """
-        import numpy as np
-
-        hf_processor = self.ctx.get_hf_processor(**kwargs)
-        image_processor = self._get_checkpoint_image_processor(**kwargs)
-
-        from vllm.transformers_utils.processors.minicpmo import MiniCPMOProcessor
-
-        # Create vendored processor with correct configuration
-        vendored_processor = MiniCPMOProcessor(
-            image_processor=image_processor,
-            feature_extractor=hf_processor.feature_extractor,
-            tokenizer=hf_processor.tokenizer,
-            pool_step=self.get_default_audio_pool_step(),
-        )
-
-        # Convert numpy arrays in image processor to lists for serialization
-        for attr in ("mean", "std"):
-            val = getattr(image_processor, attr, None)
-            if val is not None and isinstance(val, np.ndarray):
-                setattr(image_processor, attr, val.tolist())
-
-        return vendored_processor
-
-    def get_data_parser(self):
-        return MiniCPMOMultiModalDataParser(
-            target_sr=self.get_default_audio_sampling_rate(),
-            expected_hidden_size=self._get_expected_hidden_size(),
-        )
-
-    def get_supported_mm_limits(self) -> Mapping[str, int | None]:
+    def get_supported_mm_limits(self) -> Mapping[str, Optional[int]]:
         return {**super().get_supported_mm_limits(), "audio": None}
 
     def get_audio_placeholder(
@@ -341,12 +157,13 @@ class MiniCPMOProcessingInfo(MiniCPMVProcessingInfo):
         )
 
     def get_default_audio_pool_step(self) -> int:
-        hf_config = self.get_hf_config()
-        # MiniCPM-o 4.5 uses pool_step=5, older versions use 2
-        return getattr(hf_config, "audio_pool_step", 2)
+        return 2
 
     def get_default_audio_sampling_rate(self) -> int:
         return 16000
+
+    def get_chunk_length(self) -> int:
+        return self.get_hf_config().audio_chunk_length
 
     def get_max_audio_tokens_per_chunk(self) -> int:
         pool_step = self.get_default_audio_pool_step()
@@ -357,6 +174,10 @@ class MiniCPMOProcessingInfo(MiniCPMVProcessingInfo):
     def get_max_audio_chunks_with_most_features(self) -> int:
         return 30
 
+    def get_max_audio_tokens(self) -> int:
+        num_chunks = self.get_max_audio_chunks_with_most_features()
+        return self.get_max_audio_tokens_per_chunk() * num_chunks
+
     def get_audio_len_by_num_chunks(self, num_chunks: int) -> int:
         sampling_rate = self.get_default_audio_sampling_rate()
         num_tokens_per_chunk = self.get_max_audio_tokens_per_chunk()
@@ -365,17 +186,26 @@ class MiniCPMOProcessingInfo(MiniCPMVProcessingInfo):
     def get_num_frames_with_most_features(
         self,
         seq_len: int,
-        num_videos: int,
+        mm_counts: Mapping[str, int],
     ) -> int:
-        max_total_frames = self.get_max_video_frames(seq_len)
-        max_frames_per_video = min(
-            max_total_frames // max(num_videos, 1), _MAX_FRAMES_PER_VIDEO
-        )
+        max_images = mm_counts.get("image", 0)
+        max_videos = mm_counts.get("video", 0)
+        max_audios = mm_counts.get("audio", 0)
+
+        max_image_tokens = self.get_max_image_tokens() * max_images
+        max_audio_tokens = self.get_max_audio_tokens() * max_audios
+        max_total_frames = self.get_max_video_frames(seq_len -
+                                                     max_image_tokens -
+                                                     max_audio_tokens)
+        max_frames_per_video = min(max_total_frames // max(max_videos, 1),
+                                   _MAX_FRAMES_PER_VIDEO)
 
         return max(max_frames_per_video, 1)
 
 
-class MiniCPMODummyInputsBuilder(MiniCPMVDummyInputsBuilder[MiniCPMOProcessingInfo]):
+class MiniCPMODummyInputsBuilder(
+        MiniCPMVDummyInputsBuilder[MiniCPMOProcessingInfo]):
+
     def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
         num_audios = mm_counts.get("audio", 0)
 
@@ -387,28 +217,29 @@ class MiniCPMODummyInputsBuilder(MiniCPMVDummyInputsBuilder[MiniCPMOProcessingIn
         self,
         seq_len: int,
         mm_counts: Mapping[str, int],
-        mm_options: MultiModalDummyOptions,
     ) -> MultiModalDataDict:
-        audio_len = (
-            self.info.get_max_audio_chunks_with_most_features()
-            * self.info.get_default_audio_sampling_rate()
-        )
+        num_audios = mm_counts.get("audio", 0)
+        audio_len = self.info.get_max_audio_chunks_with_most_features() * \
+            self.info.get_default_audio_sampling_rate()
 
         audio_mm_data = {
-            "audio": self._get_dummy_audios(
-                length=audio_len,
-                num_audios=mm_counts.get("audio", 0),
-                overrides=mm_options.get("audio"),
-            )
+            "audio":
+            self._get_dummy_audios(length=audio_len, num_audios=num_audios)
         }
 
         return {
-            **super().get_dummy_mm_data(seq_len, mm_counts, mm_options),
+            **super().get_dummy_mm_data(seq_len, mm_counts),
             **audio_mm_data,
         }
 
 
-class MiniCPMOMultiModalProcessor(MiniCPMVMultiModalProcessor[MiniCPMOProcessingInfo]):
+class MiniCPMOMultiModalProcessor(
+        MiniCPMVMultiModalProcessor[MiniCPMOProcessingInfo]):
+
+    def _get_data_parser(self) -> MultiModalDataParser:
+        return MiniCPMOMultiModalDataParser(
+            target_sr=self.info.get_default_audio_sampling_rate())
+
     def get_audio_prompt_texts(
         self,
         audio_lens: int,
@@ -426,47 +257,40 @@ class MiniCPMOMultiModalProcessor(MiniCPMVMultiModalProcessor[MiniCPMOProcessing
         mm_data: Mapping[str, object],
         mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, NestedTensors]:
-        if (audios := mm_data.get("audio")) is None:
+        if (audios := mm_data.get("audios")) is None:
             return {}
 
-        mm_items = self.info.parse_mm_data({"audio": audios}, validate=False)
-        parsed_audios = mm_items.get_items(
-            "audio", (MiniCPMOAudioEmbeddingItems, AudioProcessorItems)
-        )
+        parsed_audios = (self._get_data_parser().parse_mm_data({
+            "audio": audios
+        }).get_items("audio",
+                     (MiniCPMOAudioEmbeddingItems, AudioProcessorItems)))
 
         if isinstance(parsed_audios, MiniCPMOAudioEmbeddingItems):
             audio_inputs = {}
         else:
-            audio_inputs = self._call_hf_processor_on_prompts(
+            audio_inputs = self._base_call_hf_processor(
                 prompts=[self.info.audio_pattern] * len(parsed_audios),
                 mm_data={"audios": [[audio] for audio in parsed_audios]},
-                mm_kwargs={**mm_kwargs, "chunk_input": True},
+                mm_kwargs={
+                    **mm_kwargs,
+                    "chunk_input": True,
+                },
                 out_keys={"audio_features", "audio_feature_lens"},
             )
 
             # Avoid padding since we need the output for each audio to be
             # independent of other audios for the cache to work correctly
-            # Flatten audio_feature_lens (list of tensors of any
-            # dimensionality, one per audio, each containing per-chunk
-            # lengths) into a flat list of integer lengths so there is
-            # one length per chunk, matching the first dimension of
-            # audio_features.  Using flatten() handles 0-D, 1-D, and
-            # higher-dimensional tensors uniformly.
-            flat_feature_lens: list[int] = []
-            for lens in audio_inputs["audio_feature_lens"]:
-                if isinstance(lens, torch.Tensor):
-                    flat_feature_lens.extend(lens.flatten().tolist())
-                else:
-                    assert isinstance(lens, int)
-                    flat_feature_lens.append(lens)
             unpadded_audio_features = [
-                feat[:, :length]
-                for feat, length in zip(
+                feat[:, :feature_len] for feat, feature_len in zip(
                     audio_inputs["audio_features"],
-                    flat_feature_lens,
+                    audio_inputs["audio_feature_lens"],
                 )
             ]
             audio_inputs["audio_features"] = unpadded_audio_features
+
+        tokenizer = self.info.get_tokenizer()
+        unk_token_id = tokenizer.get_vocab()["<unk>"]
+        audio_inputs["audio_token_id"] = torch.tensor(unk_token_id)
 
         return audio_inputs
 
@@ -484,7 +308,7 @@ class MiniCPMOMultiModalProcessor(MiniCPMVMultiModalProcessor[MiniCPMOProcessing
         self,
         mm_items: MultiModalDataItems,
         hf_processor_mm_kwargs: Mapping[str, object],
-        out_mm_kwargs: MultiModalKwargsItems,
+        out_mm_kwargs: MultiModalKwargs,
     ) -> Sequence[PromptUpdate]:
         base_updates = super()._get_prompt_updates(
             mm_items=mm_items,
@@ -492,46 +316,29 @@ class MiniCPMOMultiModalProcessor(MiniCPMVMultiModalProcessor[MiniCPMOProcessing
             out_mm_kwargs=out_mm_kwargs,
         )
 
-        tokenizer = self.info.get_tokenizer()
-        vocab = tokenizer.get_vocab()
-
-        audio_placeholder = cached_encode(
-            tokenizer, self.info.audio_pattern, add_special_tokens=False
-        )
-        unk_token_ids = [vocab["<unk>"]]
+        audio_placeholder = self.info.audio_pattern
 
         def get_audio_replacement(item_idx: int):
             audios = mm_items.get_items(
-                "audio", (MiniCPMOAudioEmbeddingItems, AudioProcessorItems)
-            )
-            assert isinstance(
-                audios, (MiniCPMOAudioEmbeddingItems, AudioProcessorItems)
-            )
+                "audio", (MiniCPMOAudioEmbeddingItems, AudioProcessorItems))
 
             if isinstance(audios, MiniCPMOAudioEmbeddingItems):
                 single_audio_embeds = audios.get(item_idx)["audio_embeds"]
                 audio_len = self.info.get_audio_len_by_num_chunks(
-                    sum(map(len, single_audio_embeds))
-                )
+                    sum(map(len, single_audio_embeds)))
             else:
                 audio_len = audios.get_audio_length(item_idx)
 
-            return PromptUpdateDetails.select_token_ids(
-                cached_encode(
-                    tokenizer,
-                    self.get_audio_prompt_texts(audio_len),
-                    add_special_tokens=False,
-                ),
-                unk_token_ids,
+            return PromptUpdateDetails.select_text(
+                self.get_audio_prompt_texts(audio_len),
+                "<unk>",
             )
 
         return [
             *base_updates,
-            PromptReplacement(
-                modality="audio",
-                target=audio_placeholder,
-                replacement=get_audio_replacement,
-            ),
+            PromptReplacement(modality="audio",
+                              target=audio_placeholder,
+                              replacement=get_audio_replacement),
         ]
 
     def _get_mm_fields_config(
@@ -543,11 +350,16 @@ class MiniCPMOMultiModalProcessor(MiniCPMVMultiModalProcessor[MiniCPMOProcessing
 
 
 class MultiModalProjector(nn.Module):
+
     def __init__(self, in_dim: int, out_dim: int):
         super().__init__()
-        self.linear1 = nn.Linear(in_features=in_dim, out_features=out_dim, bias=True)
+        self.linear1 = nn.Linear(in_features=in_dim,
+                                 out_features=out_dim,
+                                 bias=True)
         self.relu = nn.ReLU()
-        self.linear2 = nn.Linear(in_features=out_dim, out_features=out_dim, bias=True)
+        self.linear2 = nn.Linear(in_features=out_dim,
+                                 out_features=out_dim,
+                                 bias=True)
 
     def forward(self, audio_features: torch.Tensor) -> torch.Tensor:
         hidden_states = self.relu(self.linear1(audio_features))
@@ -556,16 +368,18 @@ class MultiModalProjector(nn.Module):
 
 
 class MiniCPMWhisperEncoderLayer(nn.Module):
+
     def __init__(self, config: WhisperConfig, layer_idx: int):
         super().__init__()
         self.embed_dim = config.d_model
-        self.self_attn = WhisperAttention(
-            embed_dim=self.embed_dim,
-            num_heads=config.encoder_attention_heads,
-            dropout=config.attention_dropout,
-            config=config,
-            layer_idx=layer_idx,
-        )
+        self.self_attn = WHISPER_ATTENTION_CLASSES[
+            config._attn_implementation](
+                embed_dim=self.embed_dim,
+                num_heads=config.encoder_attention_heads,
+                dropout=config.attention_dropout,
+                config=config,
+                layer_idx=layer_idx,
+            )
         self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
         self.dropout = config.dropout
         self.activation_fn = ACT2FN[config.activation_function]
@@ -580,55 +394,55 @@ class MiniCPMWhisperEncoderLayer(nn.Module):
         attention_mask: torch.Tensor,
     ) -> torch.Tensor:
         residual = hidden_states
+        past_key_values = None
         hidden_states = self.self_attn_layer_norm(hidden_states)
-        hidden_states, _ = self.self_attn(
+        hidden_states, attn_weights, past_key_values = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
+            past_key_value=past_key_values,
         )
-        hidden_states = nn.functional.dropout(
-            hidden_states, p=self.dropout, training=self.training
-        )
+        hidden_states = nn.functional.dropout(hidden_states,
+                                              p=self.dropout,
+                                              training=self.training)
         hidden_states = residual + hidden_states
 
         residual = hidden_states
         hidden_states = self.final_layer_norm(hidden_states)
         hidden_states = self.activation_fn(self.fc1(hidden_states))
-        hidden_states = nn.functional.dropout(
-            hidden_states, p=self.activation_dropout, training=self.training
-        )
+        hidden_states = nn.functional.dropout(hidden_states,
+                                              p=self.activation_dropout,
+                                              training=self.training)
         hidden_states = self.fc2(hidden_states)
-        hidden_states = nn.functional.dropout(
-            hidden_states, p=self.dropout, training=self.training
-        )
+        hidden_states = nn.functional.dropout(hidden_states,
+                                              p=self.dropout,
+                                              training=self.training)
         hidden_states = residual + hidden_states
 
         if hidden_states.dtype == torch.float16:
             hidden_states = cast_overflow_tensors(hidden_states)
 
-        outputs = (hidden_states,)
+        outputs = (hidden_states, )
 
         return outputs
 
 
 class MiniCPMWhisperEncoder(WhisperEncoder):
+
     def __init__(self, config: WhisperConfig):
         super().__init__(config)
-        self.layers = nn.ModuleList(
-            [
-                MiniCPMWhisperEncoderLayer(config, layer_idx=i)
-                for i in range(config.encoder_layers)
-            ]
-        )
+        self.layers = nn.ModuleList([
+            MiniCPMWhisperEncoderLayer(config, layer_idx=i)
+            for i in range(config.encoder_layers)
+        ])
 
     def forward(
         self,
         input_features: torch.Tensor,
-        attention_mask: torch.Tensor | None = None,
+        attention_mask: Optional[torch.Tensor] = None,
     ) -> BaseModelOutputWithPast:
         # Ignore copy
-        input_features = input_features.to(
-            dtype=self.conv1.weight.dtype, device=self.conv1.weight.device
-        )
+        input_features = input_features.to(dtype=self.conv1.weight.dtype,
+                                           device=self.conv1.weight.device)
 
         inputs_embeds = nn.functional.gelu(self.conv1(input_features))
         inputs_embeds = nn.functional.gelu(self.conv2(inputs_embeds))
@@ -637,17 +451,17 @@ class MiniCPMWhisperEncoder(WhisperEncoder):
 
         embed_pos = self.embed_positions.weight
 
-        embed_pos = embed_pos[: inputs_embeds.shape[1], :]
+        embed_pos = embed_pos[:inputs_embeds.shape[1], :]
 
         hidden_states = inputs_embeds + embed_pos
-        hidden_states = nn.functional.dropout(
-            hidden_states, p=self.dropout, training=self.training
-        )
+        hidden_states = nn.functional.dropout(hidden_states,
+                                              p=self.dropout,
+                                              training=self.training)
 
-        encoder_states: tuple[torch.Tensor, ...] = ()
+        encoder_states = ()
 
-        for encoder_layer in self.layers:
-            encoder_states = encoder_states + (hidden_states,)
+        for idx, encoder_layer in enumerate(self.layers):
+            encoder_states = encoder_states + (hidden_states, )
             to_drop = False
             if self.training:
                 dropout_probability = torch.rand([])
@@ -666,7 +480,7 @@ class MiniCPMWhisperEncoder(WhisperEncoder):
                 hidden_states = layer_outputs[0]
 
         hidden_states = self.layer_norm(hidden_states)
-        encoder_states = encoder_states + (hidden_states,)
+        encoder_states = encoder_states + (hidden_states, )
 
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
@@ -674,18 +488,11 @@ class MiniCPMWhisperEncoder(WhisperEncoder):
         )
 
 
-if TYPE_CHECKING:
-    _MiniCPMOBaseModelBase = MiniCPMVBaseModel
-else:
-    _MiniCPMOBaseModelBase = object
-
-
-class MiniCPMOBaseModel(_MiniCPMOBaseModelBase):
-    """Base mixin class for MiniCPM-O models with audio support."""
-
-    # Unlike the vision-only MiniCPM-V models, audio weights are loaded here.
-    hf_to_vllm_mapper = WeightsMapper(orig_to_new_prefix={"tts": None})
-
+@MULTIMODAL_REGISTRY.register_processor(
+    MiniCPMOMultiModalProcessor,
+    info=MiniCPMOProcessingInfo,
+    dummy_inputs=MiniCPMODummyInputsBuilder)
+class MiniCPMO(MiniCPMV2_6):
     packed_modules_mapping = {
         "qkv_proj": [
             "q_proj",
@@ -698,44 +505,30 @@ class MiniCPMOBaseModel(_MiniCPMOBaseModelBase):
         ],
     }
 
-    @classmethod
-    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
-        if modality.startswith("image"):
-            return "(<image>./</image>)"
-        if modality.startswith("video"):
-            return "(<video>./</video>)"
-        if modality.startswith("audio"):
-            return "(<audio>./</audio>)"
-
-        raise ValueError("Only image, video or audio modality is supported")
-
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self.apm = self.init_audio_module(vllm_config=vllm_config,
+                                          prefix=maybe_prefix(prefix, "apm"))
 
-        with self._mark_tower_model(vllm_config, "audio"):
-            self.apm = self.init_audio_module(
-                vllm_config=vllm_config, prefix=maybe_prefix(prefix, "apm")
-            )
+        self.audio_token_id = None
 
     def init_audio_module(self, *, vllm_config: VllmConfig, prefix: str = ""):
         # Do not use parameters temporarily
         audio_config = self.config.audio_config
         model = MiniCPMWhisperEncoder(audio_config)
         audio_output_dim = int(audio_config.encoder_ffn_dim // 4)
-        self.audio_avg_pooler = nn.AvgPool1d(
-            self.config.audio_pool_step, stride=self.config.audio_pool_step
-        )
-        self.audio_projection_layer = MultiModalProjector(
-            in_dim=audio_output_dim, out_dim=self.embed_dim
-        )
+        self.audio_avg_pooler = \
+            nn.AvgPool1d(self.config.audio_pool_step,
+                         stride=self.config.audio_pool_step)
+        self.audio_projection_layer = \
+            MultiModalProjector(in_dim=audio_output_dim,out_dim=self.embed_dim)
         self.audio_encoder_layer = -1
         return model
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loader = AutoWeightsLoader(self)
-        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
-        self._ensure_resampler_device()
-        return loaded
+    def load_weights(self, weights: Iterable[Tuple[str,
+                                                   torch.Tensor]]) -> Set[str]:
+        loader = AutoWeightsLoader(self, skip_prefixes=["tts"])
+        return loader.load_weights(weights)
 
     def subsequent_chunk_mask(
         self,
@@ -746,41 +539,30 @@ class MiniCPMOBaseModel(_MiniCPMOBaseModelBase):
         num_lookhead: int = 0,
     ) -> torch.Tensor:
         ret = torch.zeros(size, size, device=device, dtype=torch.bool)
-        # Vectorized computation of row indices and chunk boundaries
-        row_indices = torch.arange(size, device=device)
-        chunk_indices = row_indices // chunk_size
-        if num_left_chunks < 0:
-            # If num_left_chunks < 0, start is always 0 for all rows
-            start_indices = torch.zeros_like(row_indices)
-        else:
-            # Compute start indices vectorially
-            start_chunk_indices = torch.clamp(chunk_indices - num_left_chunks, min=0)
-            start_indices = start_chunk_indices * chunk_size
-        # Compute ending indices vectorially
-        end_chunk_indices = chunk_indices + 1
-        end_indices = torch.clamp(
-            end_chunk_indices * chunk_size + num_lookhead, max=size
-        )
-        # Create column indices for broadcasting
-        col_indices = torch.arange(size, device=device).unsqueeze(0)
-        start_indices = start_indices.unsqueeze(1)
-        end_indices = end_indices.unsqueeze(1)
-        # Vectorized mask creation
-        ret = (col_indices >= start_indices) & (col_indices < end_indices)
+        for i in range(size):
+            if num_left_chunks < 0:
+                start = 0
+            else:
+                start = max((i // chunk_size - num_left_chunks) * chunk_size,
+                            0)
+            ending = min((i // chunk_size + 1) * chunk_size + num_lookhead,
+                         size)
+            ret[i, start:ending] = True
         return ret
 
-    def _get_feat_extract_output_lengths(self, input_lengths: torch.LongTensor):
+    def _get_feat_extract_output_lengths(self,
+                                         input_lengths: torch.LongTensor):
         input_lengths_after_cnn = (input_lengths - 1) // 2 + 1
         input_lengths_after_pooling = (
-            input_lengths_after_cnn - self.config.audio_pool_step
-        ) // self.config.audio_pool_step + 1
-        input_lengths_after_pooling = input_lengths_after_pooling.to(dtype=torch.int32)
+            input_lengths_after_cnn -
+            self.config.audio_pool_step) // self.config.audio_pool_step + 1
+        input_lengths_after_pooling = input_lengths_after_pooling.to(
+            dtype=torch.int32)
 
         return input_lengths_after_cnn, input_lengths_after_pooling
 
     def get_audio_hidden_states(
-        self, data: MiniCPMOAudioFeatureInputs
-    ) -> list[torch.Tensor]:
+            self, data: MiniCPMOAudioFeatureInputs) -> list[torch.Tensor]:
         chunk_length = self.config.audio_chunk_length
 
         # (bs, 80, frames) or [], multi audios need filled in advance
@@ -809,26 +591,23 @@ class MiniCPMOBaseModel(_MiniCPMOBaseModelBase):
         max_seq_len = (max_mel_seq_len - 1) // 2 + 1
 
         # Create a sequence tensor of shape (batch_size, max_seq_len)
-        seq_range = (
-            torch.arange(
-                0,
-                max_seq_len,
-                dtype=audio_feature_lens.dtype,
-                device=audio_feature_lens.device,
-            )
-            .unsqueeze(0)
-            .expand(batch_size, max_seq_len)
-        )
-        lengths_expand = audio_feature_lens.unsqueeze(1).expand(batch_size, max_seq_len)
+        seq_range = (torch.arange(
+            0,
+            max_seq_len,
+            dtype=audio_feature_lens.dtype,
+            device=audio_feature_lens.device).unsqueeze(0).expand(
+                batch_size, max_seq_len))
+        lengths_expand = audio_feature_lens.unsqueeze(1).expand(
+            batch_size, max_seq_len)
         # Create mask
         padding_mask = seq_range >= lengths_expand  # 1 for padded values
 
-        audio_attention_mask_ = padding_mask.view(batch_size, 1, 1, max_seq_len).expand(
-            batch_size, 1, max_seq_len, max_seq_len
-        )
+        audio_attention_mask_ = padding_mask.view(
+            batch_size, 1, 1, max_seq_len).expand(batch_size, 1, max_seq_len,
+                                                  max_seq_len)
         audio_attention_mask = audio_attention_mask_.to(
-            dtype=self.apm.conv1.weight.dtype, device=self.apm.conv1.weight.device
-        )
+            dtype=self.apm.conv1.weight.dtype,
+            device=self.apm.conv1.weight.device)
 
         if chunk_length > 0:
             chunk_num_frame = int(chunk_length * 50)
@@ -839,22 +618,20 @@ class MiniCPMOBaseModel(_MiniCPMOBaseModelBase):
                 device=audio_attention_mask_.device,
             )
             audio_attention_mask_ = torch.logical_or(
-                audio_attention_mask_, torch.logical_not(chunk_mask)
-            )
+                audio_attention_mask_, torch.logical_not(chunk_mask))
 
         audio_attention_mask[audio_attention_mask_] = float("-inf")
         audio_states = self.apm(
-            wavforms, attention_mask=audio_attention_mask
-        ).hidden_states[self.audio_encoder_layer]
+            wavforms, attention_mask=audio_attention_mask).hidden_states[
+                self.audio_encoder_layer]
         audio_embeds = self.audio_projection_layer(audio_states)
 
         audio_embeds = audio_embeds.transpose(1, 2)
         audio_embeds = self.audio_avg_pooler(audio_embeds)
         audio_embeds = audio_embeds.transpose(1, 2)
 
-        _, feature_lens_after_pooling = self._get_feat_extract_output_lengths(
-            audio_feature_lens
-        )
+        _, feature_lens_after_pooling = \
+            self._get_feat_extract_output_lengths(audio_feature_lens)
 
         num_audio_tokens = feature_lens_after_pooling
 
@@ -864,8 +641,7 @@ class MiniCPMOBaseModel(_MiniCPMOBaseModelBase):
             target_audio_embeds_lst = list[torch.Tensor]()
             for _ in range(len(audio_feature_lens_raw[i])):
                 target_audio_embeds_lst.append(
-                    audio_embeds[idx, : num_audio_tokens[idx], :]
-                )
+                    audio_embeds[idx, :num_audio_tokens[idx], :])
                 idx += 1
 
             final_audio_embeds.append(torch.cat(target_audio_embeds_lst))
@@ -873,161 +649,77 @@ class MiniCPMOBaseModel(_MiniCPMOBaseModelBase):
         return final_audio_embeds
 
     def _parse_and_validate_audio_input(
-        self, **kwargs: object
-    ) -> MiniCPMOAudioInputs | None:
+            self, **kwargs: object) -> Optional[MiniCPMOAudioInputs]:
         audio_features = kwargs.pop("audio_features", None)
         audio_embeds = kwargs.pop("audio_embeds", None)
 
         if audio_features is None and audio_embeds is None:
             return None
 
+        audio_token_id = kwargs.pop("audio_token_id")
+        if audio_token_id is not None:
+            assert isinstance(audio_token_id, torch.Tensor)
+            self.mm_token_ids.add(audio_token_id.flatten().unique().item())
+
         if audio_embeds is not None:
+            if not isinstance(audio_embeds, (torch.Tensor, list)):
+                raise ValueError("Incorrect type of audio_embeds. "
+                                 f"Got type: {type(audio_embeds)}")
+
+            audio_embeds_flat = flatten_bn(audio_embeds)
+
             return MiniCPMOAudioEmbeddingInputs(
                 type="audio_embeds",
-                audio_embeds=audio_embeds,
+                audio_embeds=audio_embeds_flat,
             )
 
+        if not isinstance(audio_features, (torch.Tensor, list)):
+            raise ValueError("Incorrect type of audio_features. "
+                             f"Got type: {type(audio_features)}")
+
         audio_feature_lens = kwargs.pop("audio_feature_lens")
+        if not isinstance(audio_feature_lens, (torch.Tensor, list)):
+            raise ValueError("Incorrect type of audio_feature_lens. "
+                             f"Got type: {type(audio_feature_lens)}")
+
+        audio_features_flat = flatten_bn(audio_features)
+        audio_feature_lens_flat = flatten_bn(audio_feature_lens)
 
         return MiniCPMOAudioFeatureInputs(
             type="audio_features",
-            audio_features=audio_features,
-            audio_feature_lens=audio_feature_lens,
+            audio_features=audio_features_flat,
+            audio_feature_lens=audio_feature_lens_flat,
         )
 
-    def _parse_and_validate_multimodal_inputs(
-        self, **kwargs: object
-    ) -> MiniCPMOMultiModalInputs:
-        modalities = MiniCPMOMultiModalInputs(
-            **super()._parse_and_validate_multimodal_inputs(**kwargs)
-        )
+    def _parse_and_validate_multimodal_inputs(self, **kwargs: object) -> dict:
+        modalities = super()._parse_and_validate_multimodal_inputs(**kwargs)
 
         # Preserve the order of modalities if there are multiple of them
         # from the order of kwargs.
         for input_key in kwargs:
-            if (
-                input_key in ("audio_features", "audio_embeds")
-                and "audios" not in modalities
-            ):
-                modalities["audios"] = self._parse_and_validate_audio_input(**kwargs)
+            if input_key in ("audio_features",
+                             "audio_embeds") and "audios" not in modalities:
+                modalities["audios"] = self._parse_and_validate_audio_input(
+                    **kwargs)
 
         return modalities
 
     def _process_audio_input(
         self,
         audio_input: MiniCPMOAudioInputs,
-    ) -> torch.Tensor | list[torch.Tensor]:
+    ) -> Union[torch.Tensor, list[torch.Tensor]]:
         if audio_input["type"] == "audio_embeds":
             return audio_input["audio_embeds"]
 
-        assert isinstance(audio_input, MiniCPMOAudioFeatureInputs)
         return self.get_audio_hidden_states(audio_input)
 
-    def _process_multimodal_inputs(self, modalities: Mapping[str, object]):
-        base_modalities: MiniCPMVMultiModalInputs = {}
-        image_input = modalities.get("images")
-        video_input = modalities.get("videos")
-        assert image_input is None or isinstance(
-            image_input, (MiniCPMVImagePixelInputs, MiniCPMVImageEmbeddingInputs)
-        )
-        assert video_input is None or isinstance(
-            video_input, (MiniCPMVImagePixelInputs, MiniCPMVImageEmbeddingInputs)
-        )
-        if "images" in modalities:
-            base_modalities["images"] = image_input
-        if "videos" in modalities:
-            base_modalities["videos"] = video_input
-        multimodal_embeddings = super()._process_multimodal_inputs(base_modalities)
+    def _process_multimodal_inputs(self, modalities: dict):
+        multimodal_embeddings = super()._process_multimodal_inputs(modalities)
 
-        audio_input = modalities.get("audios")
-        if audio_input is not None:
-            assert isinstance(
-                audio_input,
-                (MiniCPMOAudioFeatureInputs, MiniCPMOAudioEmbeddingInputs),
-            )
-            audio_embeddings = self._process_audio_input(audio_input)
-            multimodal_embeddings += tuple(audio_embeddings)
+        for modality in modalities:
+            if modality == "audios":
+                audio_input = modalities["audios"]
+                audio_features = self._process_audio_input(audio_input)
+                multimodal_embeddings += tuple(audio_features)
 
         return multimodal_embeddings
-
-
-class MiniCPMO2_6(MiniCPMOBaseModel, MiniCPMV2_6):
-    """MiniCPM-O 2.6 model with Qwen2 backbone."""
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-
-        with self._mark_tower_model(vllm_config, "audio"):
-            self.apm = self.init_audio_module(
-                vllm_config=vllm_config, prefix=maybe_prefix(prefix, "apm")
-            )
-
-
-class MiniCPMO4_5(MiniCPMOBaseModel, MiniCPMV4_5):
-    """MiniCPM-O 4.5 model with Qwen3 backbone."""
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-
-        with self._mark_tower_model(vllm_config, "audio"):
-            self.apm = self.init_audio_module(
-                vllm_config=vllm_config, prefix=maybe_prefix(prefix, "apm")
-            )
-
-
-_MINICPMO_SUPPORT_VERSION = {
-    (2, 6): MiniCPMO2_6,
-    (4, 5): MiniCPMO4_5,
-}
-
-
-@MULTIMODAL_REGISTRY.register_processor(
-    MiniCPMOMultiModalProcessor,
-    info=MiniCPMOProcessingInfo,
-    dummy_inputs=MiniCPMODummyInputsBuilder,
-)
-class MiniCPMO(MiniCPMOBaseModel, MiniCPMV2_6):
-    """MiniCPM-O model with audio support.
-    Different versions use different LLM backbones:
-    - Version 2.6: Uses Qwen2
-    - Version 4.5: Uses Qwen3
-    """
-
-    def __new__(cls, *, vllm_config: VllmConfig, prefix: str = ""):
-        config = vllm_config.model_config.hf_config
-
-        # Determine version from config
-        if hasattr(config, "version"):
-            try:
-                version_str = str(config.version)
-                version_parts = version_str.split(".")
-                version_values = tuple(int(x) for x in version_parts[:2])
-            except (ValueError, TypeError) as e:
-                raise ValueError(
-                    f"Invalid model version format in config: {config.version}. "
-                    "Expected a dot-separated version string like '4.5'."
-                ) from e
-        else:
-            # Default to 2.6 for backward compatibility
-            version_values = (2, 6)
-
-        # Dispatch class based on version
-        if len(version_values) == 2:
-            version_key = (version_values[0], version_values[1])
-            instance_cls = _MINICPMO_SUPPORT_VERSION.get(version_key)
-        else:
-            instance_cls = None
-        if instance_cls is None:
-            supported_versions = ", ".join(
-                [f"{v[0]}.{v[1]}" for v in sorted(_MINICPMO_SUPPORT_VERSION.keys())]
-            )
-            raise ValueError(
-                f"Currently, MiniCPMO only supports versions "
-                f"{supported_versions}. Got version: {version_values}"
-            )
-
-        return instance_cls(vllm_config=vllm_config, prefix=prefix)
-
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        # This __init__ won't be called due to __new__ returning a different class
-        pass

@@ -1,45 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 # Description: Test the lazy import module
 # The utility function cannot be placed in `vllm.utils`
 # this needs to be a standalone script
 import sys
+from contextlib import nullcontext
+
+from vllm_test_utils import BlameResult, blame
 
 # List of modules that should not be imported too early.
 # Lazy import `torch._inductor.async_compile` to avoid creating
 # too many processes before we set the number of compiler threads.
 # Lazy import `cv2` to avoid bothering users who only use text models.
 # `cv2` can easily mess up the environment.
-# `openai`, `fastapi` and `starlette` belong to the frontend layer; `vllm.config`
-# (imported by every process) and the engine core's `vllm.v1.structured_output`
-# must not pull them in.
-module_names = [
-    "torch._inductor.async_compile",
-    "cv2",
-    "openai",
-    "fastapi",
-    "starlette",
-]
+module_names = ["torch._inductor.async_compile", "cv2"]
 
-# set all modules in `module_names` to be None.
-# if we import any modules during `import vllm`, there would be a
-# hard error and nice stacktrace on the first import.
-for module_name in module_names:
-    sys.modules[module_name] = None
 
-import vllm  # noqa
-import vllm.config  # noqa
-import vllm.v1.structured_output  # noqa
+def any_module_imported():
+    return any(module_name in sys.modules for module_name in module_names)
 
-# Resolving config defaults must not import the allreduce fusion pass module:
-# it eagerly imports `flashinfer.comm`, whose import initializes CUDA in the
-# API server process and makes vLLM force the `spawn` multiprocessing method.
-from vllm.config.compilation import PassConfig  # noqa
 
-PassConfig().flashinfer_max_size(2)
-_FUSION_PASS = "vllm.compilation.passes.fusion.allreduce_rms_fusion"
-assert _FUSION_PASS not in sys.modules, (
-    "PassConfig.flashinfer_max_size() imported the allreduce fusion pass "
-    "module, which initializes CUDA as an import side effect"
-)
+# In CI, we only check finally if the module is imported.
+# If it is indeed imported, we can rerun the test with `use_blame=True`,
+# which will trace every function call to find the first import location,
+# and help find the root cause.
+# We don't run it in CI by default because it is slow.
+use_blame = False
+context = blame(any_module_imported) if use_blame else nullcontext()
+with context as result:
+    import vllm  # noqa
+
+if use_blame:
+    assert isinstance(result, BlameResult)
+    print(f"the first import location is:\n{result.trace_stack}")
+
+assert not any_module_imported(), (
+    f"Some the modules in {module_names} are imported. To see the first"
+    f" import location, run the test with `use_blame=True`.")

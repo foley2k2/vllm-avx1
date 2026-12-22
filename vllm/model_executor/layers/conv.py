@@ -10,6 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from vllm.model_executor.custom_op import CustomOp
+from vllm.utils import is_torch_equal_or_newer as is_torch_equal
 
 
 class ConvLayerBase(CustomOp):
@@ -142,7 +143,7 @@ class Conv2dLayer(ConvLayerBase):
         return x
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
-        """Expected input shape: (batch_size, in_channels, height, width)."""
+        """Expected input shape: (batch_size, in_channels, height, width)"""
         assert x.dim() == 4
         if self.enable_linear:
             return self._forward_mulmat(x)
@@ -152,6 +153,58 @@ class Conv2dLayer(ConvLayerBase):
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         # By default, we use CUDNN's convolution ops with optimization.
         return self._forward_conv(x)
+
+
+class CausalConv2dLayer(Conv2dLayer):
+    """
+    A causal version of nn.Conv2d where each location in the 2D matrix would
+    have no access to locations on its right or down
+    All arguments are the same as nn.Conv2d except padding which should be
+    set as None
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        stride: int,
+        padding: int = 0,
+        dilation: int = 1,
+        groups: int = 1,
+        bias: bool = True,
+        padding_mode: str = "zeros",
+        *,
+        params_dtype: torch.dtype | None = None,
+    ) -> None:
+        if padding is not None:
+            raise ValueError(
+                "Argument padding should be set to None for CausalConv2dLayer."
+            )
+        self._left_padding: int = kernel_size - 1
+        self._right_padding: int = stride - 1
+        padding = 0
+
+        super().__init__(
+            in_channels,
+            out_channels,
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            groups,
+            bias,
+            padding_mode,
+            params_dtype=params_dtype,
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        x = F.pad(x, pad=(self._left_padding, self._right_padding, 0, 0))
+        x = super().forward(x)
+        return x
 
 
 # --8<-- [start:conv3d]
@@ -192,19 +245,25 @@ class Conv3dLayer(ConvLayerBase):
         return x
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
-        """Expected input shape: (batch_size, in_channels, time, height, width)."""
+        """Expected input shape: (batch_size, in_channels, time, height, width)"""
         if self.enable_linear:
             return self._forward_mulmat(x)
         else:
             return self._forward_conv(x)
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
-        # PyTorch disabled CUDNN's Conv3D, which caused a
+        # PyTorch2.9.0 disabled CUDNN's Conv3D, which caused a
         # significant performance regression.
         # See: https://github.com/vllm-project/vllm/issues/27406
         # and https://github.com/pytorch/pytorch/issues/166122
-        # and https://github.com/huggingface/transformers/pull/45041
         # By default, we use CUDNN's convolution ops with optimization.
+        if self.enable_linear and (is_torch_equal("2.9.0") or is_torch_equal("2.9.1")):
+            return self._forward_mulmat(x)
+        # Backport: cuDNN's Conv3D cannot find an engine on Pascal sm_61
+        # ("GET was unable to find an engine to execute this computation").
+        # When the convolution is a plain kernel==stride / no-padding op
+        # (enable_linear), compute it via unfold + matmul instead, which is
+        # mathematically identical and avoids cuDNN entirely.
         if self.enable_linear:
             return self._forward_mulmat(x)
         return self._forward_conv(x)

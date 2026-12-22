@@ -1,0 +1,10 @@
+diff --git a/csrc/cpu/mla_decode.cpp b/csrc/cpu/mla_decode.cpp
+index 43fd206fc4..7a839c870f 100644
+--- a/csrc/cpu/mla_decode.cpp
++++ b/csrc/cpu/mla_decode.cpp
+@@ -1,4 +1,5 @@
+ #include "cpu_types.hpp"
++#include "sleef_compat.hpp"
+ #include <float.h>
+ 
+ namespace {

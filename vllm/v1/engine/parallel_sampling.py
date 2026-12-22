@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from copy import copy
-from typing import cast
+from typing import Optional
 
 from vllm.outputs import CompletionOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
-from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.metrics.stats import IterationStats
 
 
@@ -18,7 +16,6 @@ class ParentRequest:
     """
 
     request_id: str
-    external_req_id: str
     sampling_params: SamplingParams
 
     # To track the completion of child requests
@@ -31,39 +28,27 @@ class ParentRequest:
     max_num_generation_tokens: int
 
     # To efficiently obtain child sampling params
-    cached_child_sampling_params: SamplingParams | None
+    cached_child_sampling_params: Optional[SamplingParams]
 
-    # RequestOutput covers all samples, so keep the prefill stats of the child
-    # with the fewest cached tokens. FinishedRequestStats records each child's
-    # own count.
-    num_cached_tokens: int | None
-    num_cache_creation_tokens: int
-
-    def __init__(self, request: EngineCoreRequest) -> None:
-        assert request.external_req_id is not None
-        sampling_params = request.params
-        self.request_id = request.request_id
-        self.external_req_id = request.external_req_id
+    def __init__(self, request_id: str,
+                 sampling_params: SamplingParams) -> None:
+        self.request_id = request_id
         self.sampling_params = sampling_params
 
         self.child_requests = set()
-        self.output_aggregator = (
-            [cast(CompletionOutput, None)] * sampling_params.n
-            if (sampling_params.output_kind == RequestOutputKind.FINAL_ONLY)
-            else []
-        )
+        self.output_aggregator = [None] * sampling_params.n if (
+            sampling_params.output_kind
+            == RequestOutputKind.FINAL_ONLY) else []
         self.max_num_generation_tokens = 0
         self.cached_child_sampling_params = None
-        self.num_cached_tokens = None
-        self.num_cache_creation_tokens = 0
 
     def _get_child_sampling_params(
         self,
         index: int,
     ) -> SamplingParams:
-        """Efficiently obtain child `sampling_params`.
+        """Efficiently obtain child `sampling_params`
 
-        If `sampling_params.seed` is not `None` then
+        If `sampling_params.seed` is not `None` then 
         each child request requires a unique clone of
         parent `sampling_params` with a unique seed.
 
@@ -72,7 +57,6 @@ class ParentRequest:
 
         Returns:
           Child `sampling_params` instance.
-
         """
         seed = self.sampling_params.seed
         if self.cached_child_sampling_params:
@@ -91,13 +75,12 @@ class ParentRequest:
 
     def get_child_info(self, index: int) -> tuple[str, SamplingParams]:
         """Get child request ID and sampling params.
-
+        
         Args:
           index: index within `n` child requests.
-
+        
         Returns:
           (request ID, sampling_params) tuple
-
         """
         child_req_id = f"{index}_{self.request_id}"
         self.child_requests.add(child_req_id)
@@ -111,57 +94,39 @@ class ParentRequest:
         self,
         child_request_id: str,
         completion_output: CompletionOutput,
-    ) -> tuple[list[CompletionOutput], bool]:
-        already_finished_and_returned: bool = False
+    ) -> tuple[str, list[CompletionOutput], bool]:
         if completion_output.finished():
-            if child_request_id in self.child_requests:
-                self.child_requests.remove(child_request_id)
-            else:
-                # child request ID is not available in child_requests
-                # which means the request had finished in previous
-                # batch step and returned to the client earlier
-                already_finished_and_returned = True
+            self.child_requests.remove(child_request_id)
 
         if self.sampling_params.output_kind != RequestOutputKind.FINAL_ONLY:
-            # If streaming, just return the current output
-            #
-            # DO NOT output finished and already returned child request to client again
-            outputs = [] if already_finished_and_returned else [completion_output]
+            # If streaming, just return the current output.
+            outputs = [completion_output]
         else:
             # If not streaming, aggregate the n final outputs.
             self.output_aggregator[completion_output.index] = completion_output
             outputs = [] if self.child_requests else self.output_aggregator
 
         finished = not self.child_requests
-        return outputs, finished
-
-    def observe_prefill(
-        self, num_cached_tokens: int, num_cache_creation_tokens: int
-    ) -> None:
-        if self.num_cached_tokens is None or num_cached_tokens < self.num_cached_tokens:
-            self.num_cached_tokens = num_cached_tokens
-            self.num_cache_creation_tokens = num_cache_creation_tokens
+        return self.request_id, outputs, finished
 
     def observe_num_generation_tokens(self, num_generation_tokens: int):
-        self.max_num_generation_tokens = max(
-            num_generation_tokens, self.max_num_generation_tokens
-        )
+        self.max_num_generation_tokens = max(num_generation_tokens,
+                                             self.max_num_generation_tokens)
         return self.max_num_generation_tokens
 
     @staticmethod
-    def observe_finished_request(
-        parent_req: "ParentRequest | None",
-        iteration_stats: IterationStats,
-        num_generation_tokens: int,
-    ):
+    def observe_finished_request(parent_req: Optional['ParentRequest'],
+                                 iteration_stats: IterationStats,
+                                 num_generation_tokens: int):
+
         n_param = parent_req.n if parent_req is not None else 1
 
         if parent_req is not None:
             num_generation_tokens = parent_req.observe_num_generation_tokens(
-                num_generation_tokens
-            )
+                num_generation_tokens)
 
         # Child requests finished, we can now record to iteration stats
         if parent_req is None or not parent_req.child_requests:
-            iteration_stats.max_num_generation_tokens_iter.append(num_generation_tokens)
+            iteration_stats.max_num_generation_tokens_iter.append(
+                num_generation_tokens)
             iteration_stats.n_params_iter.append(n_param)

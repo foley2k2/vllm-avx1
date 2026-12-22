@@ -1,35 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, overload
+from typing import TYPE_CHECKING, Any, Protocol, overload
 
 if TYPE_CHECKING:
     from transformers import BatchEncoding
 
-    from vllm.renderers.chat_utils import ChatCompletionMessageParam
-
-
-class SupportsPromptOffsets(Protocol):
-    """Optional tokenizer interface for aligning completion echoes."""
-
-    def decode_prompt_with_offsets(
-        self, ids: list[int]
-    ) -> tuple[str, list[int]] | None:
-        """Decode the prompt and return one character offset per token.
-
-        Each offset is the token's start in the decoded string. Tokens that
-        start in the same character share its offset. Return None if the
-        tokenizer cannot determine the offsets.
-
-        Callers omit hidden tokens before decoding and use the offsets only
-        when the decoded text matches the echoed prompt.
-        """
-        ...
-
-
-def supports_prompt_offsets(tokenizer: object) -> TypeGuard[SupportsPromptOffsets]:
-    return callable(getattr(tokenizer, "decode_prompt_with_offsets", None))
+    from vllm.entrypoints.chat_utils import ChatCompletionMessageParam
 
 
 class TokenizerLike(Protocol):
@@ -139,14 +116,12 @@ class TokenizerLike(Protocol):
     def convert_tokens_to_string(self, tokens: list[str]) -> str:
         raise NotImplementedError
 
-    def decode(
-        self, ids: Sequence[int] | int, skip_special_tokens: bool = False
-    ) -> str:
+    def decode(self, ids: list[int] | int, skip_special_tokens: bool = False) -> str:
         raise NotImplementedError
 
     def convert_ids_to_tokens(
         self,
-        ids: Sequence[int],
+        ids: list[int],
         skip_special_tokens: bool = False,
     ) -> list[str]:
         raise NotImplementedError

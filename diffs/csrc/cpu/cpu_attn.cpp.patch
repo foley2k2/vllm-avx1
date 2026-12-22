@@ -1,0 +1,35 @@
+diff --git a/csrc/cpu/cpu_attn.cpp b/csrc/cpu/cpu_attn.cpp
+index afdc0e0eca..e71390f2e5 100644
+--- a/csrc/cpu/cpu_attn.cpp
++++ b/csrc/cpu/cpu_attn.cpp
+@@ -1,4 +1,7 @@
+ #include "cpu_attn_dispatch_generated.h"
++#include "cpu/cpu_types.hpp"
++#include <torch/torch.h>
++#include <ATen/ATen.h>
+ 
+ // Runtime check for AMX-FP8, implemented in cpu_isa.cpp.
+ extern bool runtime_has_amx_fp8();
+@@ -46,6 +49,14 @@ torch::Tensor get_scheduler_metadata(
+     const std::optional<torch::Tensor>& dynamic_causal,
+     const std::string& kv_cache_dtype) {
+   cpu_attention::ISA isa;
++#ifdef VLLM_FORCE_SCALAR
++  // Scalar fallback: only support VEC/VEC16 ISA types
++  if (isa_hint == "vec" || isa_hint == "vec16") {
++    isa = (isa_hint == "vec") ? cpu_attention::ISA::VEC : cpu_attention::ISA::VEC16;
++  } else {
++    TORCH_CHECK(false, "Scalar fallback only supports 'vec' or 'vec16' ISA hints, got: " + isa_hint);
++  }
++#else
+   if (isa_hint == "amx") {
+     isa = cpu_attention::ISA::AMX;
+   } else if (isa_hint == "amx_fp8") {
+@@ -65,6 +76,7 @@ torch::Tensor get_scheduler_metadata(
+   } else {
+     TORCH_CHECK(false, "Unsupported CPU attention ISA hint: " + isa_hint);
+   }
++#endif
+ 
+   cpu_attention::AttentionScheduler::ScheduleInput input;
+   input.num_reqs = num_req;

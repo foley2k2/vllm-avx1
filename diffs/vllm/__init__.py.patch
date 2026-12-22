@@ -1,0 +1,47 @@
+diff --git a/vllm/__init__.py b/vllm/__init__.py
+index 16101ca245..214aee5818 100644
+--- a/vllm/__init__.py
++++ b/vllm/__init__.py
+@@ -1,3 +1,33 @@
++
++# Runtime CPU feature detection for AVX-only compatibility
++import os
++import sys
++
++def _check_cpu_features():
++    """Check if CPU supports required features for vLLM C extensions"""
++    try:
++        # Check for AVX2 support
++        with open('/proc/cpuinfo', 'r') as f:
++            cpuinfo = f.read().lower()
++            has_avx = 'avx' in cpuinfo
++            has_avx2 = 'avx2' in cpuinfo
++            
++        if not has_avx2:
++            return False, "AVX2 not supported (found AVX-only CPU)"
++        
++        return True, "CPU features OK"
++    except Exception as e:
++        return False, f"Could not check CPU features: {e}"
++
++# Check CPU features before importing C extensions
++_cpu_ok, _cpu_msg = _check_cpu_features()
++if not _cpu_ok:
++    print(f"WARNING: {_cpu_msg}")
++    print("vLLM C extensions require AVX2 support.")
++    print("Attempting to import anyway (may fail with SIGILL)...")
++from vllm import _pure_torch_ops  # noqa: F401
++from vllm import _avx_fallback  # noqa: F401
++
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """vLLM: a high-throughput and memory-efficient inference engine for LLMs."""
+@@ -12,6 +42,8 @@ import typing
+ # modules to ensure that the environment variables are set before any
+ # other modules are imported.
+ import vllm.env_override  # noqa: F401
++from vllm._torchvision_compat import patch_torch_library
++patch_torch_library()  # Handle missing torchvision C extensions
+ 
+ MODULE_ATTRS = {
+     "AsyncEngineArgs": ".engine.arg_utils:AsyncEngineArgs",

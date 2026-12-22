@@ -1,0 +1,12 @@
+diff --git a/csrc/cpu/mamba_cpu.cpp b/csrc/cpu/mamba_cpu.cpp
+index 54e4f99c2d..409bea562d 100644
+--- a/csrc/cpu/mamba_cpu.cpp
++++ b/csrc/cpu/mamba_cpu.cpp
+@@ -11,6 +11,7 @@
+ #include <c10/util/Optional.h>
+ 
+ #include "cpu_types.hpp"
++#include "sleef_compat.hpp"
+ 
+ // ---------------------------------------------------------------------------
+ // causal_conv1d_update

@@ -1,102 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
 import queue
-import sys
 import uuid
 import weakref
 from abc import ABC, abstractmethod
-from array import array
-from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Sequence
+from collections import deque
+from collections.abc import Awaitable, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass
-from multiprocessing.queues import Queue
+from dataclasses import dataclass, field
 from threading import Thread
-from typing import Any, TypeAlias, TypeVar
+from typing import Any, Callable, Optional, TypeVar, Union
 
-import msgspec
-import msgspec.msgpack
-import numpy as np
 import zmq
 import zmq.asyncio
 
-from vllm import envs
 from vllm.config import VllmConfig
-from vllm.config.kv_events import KVEventsConfig
-from vllm.distributed.elastic_ep.external_elastic_ep import (
-    ExternalElasticEPScaleCoordinator,
-)
-from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.renderers import BaseRenderer
-from vllm.tasks import SupportedTask
-from vllm.tracing import instrument
-from vllm.utils.async_utils import in_loop
-from vllm.utils.network_utils import (
-    close_sockets,
-    get_open_zmq_inproc_path,
-    make_zmq_socket,
-)
-from vllm.v1.engine import (
-    EEP_NOTIFICATION_CALL_ID,
-    FT_STATUS_CALL_ID,
-    CheckpointState,
-    EEPNotificationType,
-    EngineCoreOutputs,
-    EngineCoreReadyResponse,
-    EngineCoreRequest,
-    EngineCoreRequestType,
-    EngineHealthState,
-    KVCacheGroupMetadata,
-    PauseMode,
-    ReconfigureDistributedRequest,
-    ReconfigureRankType,
-    UtilityOutput,
-)
-from vllm.v1.engine.coordinator import DPCoordinator
+from vllm.utils import (get_open_zmq_inproc_path, get_open_zmq_ipc_path,
+                        make_zmq_socket)
+from vllm.v1.engine import (EngineCoreOutputs, EngineCoreRequest,
+                            EngineCoreRequestType, UtilityOutput)
 from vllm.v1.engine.core import EngineCore, EngineCoreProc
 from vllm.v1.engine.exceptions import EngineDeadError
-from vllm.v1.engine.tensor_ipc import TensorIpcSender
-from vllm.v1.engine.utils import (
-    CoreEngineActorManager,
-    CoreEngineProcManager,
-    EngineZmqAddresses,
-    get_engine_zmq_bind_addresses,
-    launch_core_engines,
-)
-from vllm.v1.executor import Executor
-from vllm.v1.fault_tolerance.engine_core_sentinel import FT_UTILITY_METHOD
-from vllm.v1.fault_tolerance.utils import (
-    FaultToleranceRequest,
-    FaultToleranceResult,
-)
-from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
+from vllm.v1.executor.abstract import Executor
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
+from vllm.v1.utils import BackgroundProcHandle
 
 logger = init_logger(__name__)
 
-AnyFuture: TypeAlias = asyncio.Future[Any] | Future[Any]
+AnyFuture = Union[asyncio.Future[Any], Future[Any]]
 
-_R = TypeVar("_R")  # Return type for collective_rpc
+_R = TypeVar('_R')  # Return type for collective_rpc
 
-EngineIdentity = bytes
-
-
-def _with_packed_prompt(request: EngineCoreRequest) -> EngineCoreRequest:
-    """Copy of request with its prompt token ids as an int32 ndarray, which is
-    sent out of band when long and decoded by the engine without a Python int
-    per token. The frontend keeps the original."""
-    if not isinstance(request.prompt_token_ids, list):
-        return request
-    packed = np.frombuffer(array("i", request.prompt_token_ids), dtype=np.int32)
-    return msgspec.structs.replace(request, prompt_token_ids=packed)
+STARTUP_POLL_PERIOD_MS = 10000
 
 
 class EngineCoreClient(ABC):
-    """EngineCoreClient: subclasses handle different methods for pushing
+    """
+    EngineCoreClient: subclasses handle different methods for pushing 
         and pulling from the EngineCore for asyncio / multiprocessing.
 
     Subclasses:
@@ -105,133 +48,52 @@ class EngineCoreClient(ABC):
     * AsyncMPClient: ZMQ + background proc EngineCore w/ asyncio (for AsyncLLM)
     """
 
-    def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
-        """KV-event publisher config of each ready engine, keyed by DP rank."""
-        return {}
-
     @staticmethod
     def make_client(
         multiprocess_mode: bool,
         asyncio_mode: bool,
         vllm_config: VllmConfig,
         executor_class: type[Executor],
-        collect_stats: bool,
-        renderer: BaseRenderer | None = None,
+        log_stats: bool,
     ) -> "EngineCoreClient":
-        # renderer is passed through to the multiprocess clients, which start
-        # the frontend MM warmup (renderer.start_mm_warmup_in_background) once
-        # the engine-core processes have been forked, so warmup overlaps
-        # engine-core load without a live thread at fork() time. In-process
-        # clients do not take a renderer: the engine core is built in this
-        # process, so there is no other process to overlap with and the MM
-        # warmup runs synchronously inside renderer.warmup() instead.
+
         # TODO: support this for debugging purposes.
         if asyncio_mode and not multiprocess_mode:
             raise NotImplementedError(
                 "Running EngineCore in asyncio without multiprocessing "
-                "is not currently supported."
-            )
+                "is not currently supported.")
 
         if multiprocess_mode and asyncio_mode:
-            return EngineCoreClient.make_async_mp_client(
-                vllm_config,
-                executor_class,
-                collect_stats,
-                renderer=renderer,
-            )
+            if vllm_config.parallel_config.data_parallel_size > 1:
+                return DPAsyncMPClient(vllm_config, executor_class, log_stats)
+
+            return AsyncMPClient(vllm_config, executor_class, log_stats)
 
         if multiprocess_mode and not asyncio_mode:
-            return SyncMPClient(
-                vllm_config,
-                executor_class,
-                collect_stats,
-                renderer=renderer,
-            )
+            return SyncMPClient(vllm_config, executor_class, log_stats)
 
-        return InprocClient(vllm_config, executor_class, collect_stats)
-
-    @staticmethod
-    @instrument(span_name="Overall Loading")
-    def make_async_mp_client(
-        vllm_config: VllmConfig,
-        executor_class: type[Executor],
-        collect_stats: bool,
-        client_addresses: dict[str, Any] | None = None,
-        client_count: int = 1,
-        client_index: int = 0,
-        renderer: BaseRenderer | None = None,
-    ) -> "AsyncMPClient":
-        parallel_config = vllm_config.parallel_config
-        client_args = (
-            vllm_config,
-            executor_class,
-            collect_stats,
-            client_addresses,
-            client_count,
-            client_index,
-        )
-        if parallel_config.data_parallel_size > 1:
-            if parallel_config.data_parallel_external_lb:
-                # External load balancer - client per DP rank.
-                return DPAsyncMPClient(
-                    *client_args,
-                    renderer=renderer,
-                )
-            # Internal load balancer - client balances to all DP ranks.
-            return DPLBAsyncMPClient(
-                *client_args,
-                renderer=renderer,
-            )
-        return AsyncMPClient(
-            *client_args,
-            renderer=renderer,
-        )
+        return InprocClient(vllm_config, executor_class, log_stats)
 
     @abstractmethod
-    def shutdown(self, timeout: float | None = None) -> None: ...
+    def shutdown(self):
+        ...
 
     def get_output(self) -> EngineCoreOutputs:
-        raise NotImplementedError
-
-    def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
-        raise NotImplementedError
-
-    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
         raise NotImplementedError
 
     def add_request(self, request: EngineCoreRequest) -> None:
         raise NotImplementedError
 
-    def profile(
-        self,
-        is_start: bool = True,
-        profile_prefix: str | None = None,
-        delay_iterations: int | None = None,
-        max_iterations: int | None = None,
-        profiler_kwargs: dict | None = None,
-    ) -> None:
+    def profile(self, is_start: bool = True) -> None:
         raise NotImplementedError
 
-    def reset_mm_cache(self) -> None:
+    def reset_prefix_cache(self) -> None:
         raise NotImplementedError
 
-    def reset_prefix_cache(
-        self, reset_running_requests: bool = False, reset_connector: bool = False
-    ) -> bool:
+    def sleep(self, level: int = 1) -> None:
         raise NotImplementedError
 
-    def reset_encoder_cache(self) -> None:
-        raise NotImplementedError
-
-    def sleep(
-        self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
-    ) -> None:
-        raise NotImplementedError
-
-    def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
-        raise NotImplementedError
-
-    def wake_up(self, tags: list[str] | None = None) -> bool:
+    def wake_up(self, tags: Optional[list[str]] = None) -> None:
         raise NotImplementedError
 
     def is_sleeping(self) -> bool:
@@ -240,25 +102,7 @@ class EngineCoreClient(ABC):
     def execute_dummy_batch(self) -> None:
         raise NotImplementedError
 
-    def set_weight_version(self, weight_version: str) -> None:
-        raise NotImplementedError
-
-    def get_weight_version(self) -> str:
-        raise NotImplementedError
-
     async def execute_dummy_batch_async(self) -> None:
-        raise NotImplementedError
-
-    def get_engine_ranks(self) -> list[int]:
-        raise NotImplementedError
-
-    async def check_health_generate_async(self, engine_rank: int) -> EngineHealthState:
-        raise NotImplementedError
-
-    async def set_weight_version_async(self, weight_version: str) -> None:
-        raise NotImplementedError
-
-    async def get_weight_version_async(self) -> str:
         raise NotImplementedError
 
     def abort_requests(self, request_ids: list[str]) -> None:
@@ -276,92 +120,38 @@ class EngineCoreClient(ABC):
     def pin_lora(self, lora_id: int) -> bool:
         raise NotImplementedError
 
-    def save_sharded_state(
-        self, path: str, pattern: str | None = None, max_size: int | None = None
-    ) -> None:
+    def save_sharded_state(self,
+                           path: str,
+                           pattern: Optional[str] = None,
+                           max_size: Optional[int] = None) -> None:
         raise NotImplementedError
 
-    def collective_rpc(
-        self,
-        method: str | Callable[..., _R],
-        timeout: float | None = None,
-        args: tuple = (),
-        kwargs: dict[str, Any] | None = None,
-    ) -> list[_R]:
+    def collective_rpc(self,
+                       method: Union[str, Callable[..., _R]],
+                       timeout: Optional[float] = None,
+                       args: tuple = (),
+                       kwargs: Optional[dict[str, Any]] = None) -> list[_R]:
         raise NotImplementedError
-
-    def dp_engines_running(self) -> bool:
-        """Returns True if data parallel engines are collectively in a
-        running state."""
-        raise NotImplementedError
-
-    async def commit_elastic_ep(self) -> None:
-        raise NotImplementedError
-
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
-        raise NotImplementedError
-
-    async def abort_external_elastic_ep(self, error: str) -> None:
-        raise NotImplementedError
-
-    async def get_external_elastic_ep_status(
-        self,
-    ) -> dict[str, str | int | None] | None:
-        return None
 
     async def get_output_async(self) -> EngineCoreOutputs:
-        raise NotImplementedError
-
-    async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
         raise NotImplementedError
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         raise NotImplementedError
 
-    async def profile_async(
-        self,
-        is_start: bool = True,
-        profile_prefix: str | None = None,
-        delay_iterations: int | None = None,
-        max_iterations: int | None = None,
-        profiler_kwargs: dict | None = None,
-    ) -> None:
+    async def profile_async(self, is_start: bool = True) -> None:
         raise NotImplementedError
 
-    async def reset_mm_cache_async(self) -> None:
+    async def reset_prefix_cache_async(self) -> None:
         raise NotImplementedError
 
-    async def reset_prefix_cache_async(
-        self, reset_running_requests: bool = False, reset_connector: bool = False
-    ) -> bool:
+    async def sleep_async(self, level: int = 1) -> None:
         raise NotImplementedError
 
-    async def reset_encoder_cache_async(self) -> None:
-        raise NotImplementedError
-
-    async def sleep_async(
-        self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
-    ) -> None:
-        raise NotImplementedError
-
-    async def release_kv_cache_memory_async(self, reset_connector: bool = True) -> None:
-        raise NotImplementedError
-
-    async def wake_up_async(self, tags: list[str] | None = None) -> bool:
+    async def wake_up_async(self, tags: Optional[list[str]] = None) -> None:
         raise NotImplementedError
 
     async def is_sleeping_async(self) -> bool:
-        raise NotImplementedError
-
-    async def checkpoint_prepare_async(
-        self, mode: PauseMode, release_weights: bool = False
-    ) -> str | None:
-        raise NotImplementedError
-
-    async def checkpoint_restore_async(self) -> None:
-        raise NotImplementedError
-
-    async def checkpoint_state_async(self) -> tuple[CheckpointState, str | None]:
         raise NotImplementedError
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
@@ -379,37 +169,24 @@ class EngineCoreClient(ABC):
     async def pin_lora_async(self, lora_id: int) -> bool:
         raise NotImplementedError
 
-    async def save_sharded_state_async(
-        self, path: str, pattern: str | None = None, max_size: int | None = None
-    ) -> None:
+    async def save_sharded_state_async(self,
+                                       path: str,
+                                       pattern: Optional[str] = None,
+                                       max_size: Optional[int] = None) -> None:
         raise NotImplementedError
 
     async def collective_rpc_async(
-        self,
-        method: str | Callable[..., _R],
-        timeout: float | None = None,
-        args: tuple = (),
-        kwargs: dict[str, Any] | None = None,
-    ) -> list[_R]:
-        raise NotImplementedError
-
-    async def stage_weights_async(self, update_info: Any) -> None:
-        raise NotImplementedError
-
-    async def staging_status_async(self) -> list[tuple[bool, str | None]]:
-        raise NotImplementedError
-
-    async def handle_fault(
-        self, fault_tolerance_request: FaultToleranceRequest
-    ) -> FaultToleranceResult:
-        raise NotImplementedError
-
-    async def get_status(self):
+            self,
+            method: Union[str, Callable[..., _R]],
+            timeout: Optional[float] = None,
+            args: tuple = (),
+            kwargs: Optional[dict[str, Any]] = None) -> list[_R]:
         raise NotImplementedError
 
 
 class InprocClient(EngineCoreClient):
-    """InprocClient: client for in-process EngineCore. Intended
+    """
+    InprocClient: client for in-process EngineCore. Intended 
     for use in LLMEngine for V0-style add_request() and step()
         EngineCore setup in this process (no busy loop).
 
@@ -417,105 +194,39 @@ class InprocClient(EngineCoreClient):
         * pulls EngineCoreOutputs by stepping the EngineCore
     """
 
-    # Takes no renderer: this class has no _start_mm_warmup (only MPClient
-    # does), so a renderer would never be used here. EngineCore is built in
-    # this process and MM warmup runs synchronously inside renderer.warmup().
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        executor_class: type[Executor],
-        collect_stats: bool,
-        *,
-        executor_fail_callback: Callable | None = None,
-    ):
-        self.engine_core = EngineCore(
-            vllm_config,
-            executor_class,
-            collect_stats,
-            executor_fail_callback=executor_fail_callback,
-        )
-        # Release the executor's workers when the client is collected, as
-        # MPClient does; they hold GPU memory for the life of the process
-        # otherwise. The callback must not reference self, or self would stay
-        # reachable and the finalizer would never run.
-        self._finalizer = weakref.finalize(self, self.engine_core.shutdown)
+    def __init__(self, *args, **kwargs):
+        self.engine_core = EngineCore(*args, **kwargs)
 
     def get_output(self) -> EngineCoreOutputs:
-        outputs, model_executed = self.engine_core.step_fn()
-        self.engine_core.post_step(model_executed=model_executed)
-        # Read by LLMEngine.step() to keep the DP ranks' collectives aligned.
-        self.last_step_model_executed = model_executed
-        return outputs and outputs.get(0) or EngineCoreOutputs()
-
-    def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
-        return self.engine_core.get_supported_tasks()
+        return self.engine_core.step()
 
     def add_request(self, request: EngineCoreRequest) -> None:
-        req, request_wave = self.engine_core.preprocess_add_request(request)
-        self.engine_core.add_request(req, request_wave)
+        self.engine_core.add_request(request)
 
     def abort_requests(self, request_ids: list[str]) -> None:
         if len(request_ids) > 0:
             self.engine_core.abort_requests(request_ids)
 
-    def shutdown(self, timeout: float | None = None) -> None:
-        if self._finalizer.detach() is not None:
-            self.engine_core.shutdown()
+    def shutdown(self) -> None:
+        self.engine_core.shutdown()
 
-    def profile(
-        self,
-        is_start: bool = True,
-        profile_prefix: str | None = None,
-        delay_iterations: int | None = None,
-        max_iterations: int | None = None,
-        profiler_kwargs: dict | None = None,
-    ) -> None:
-        self.engine_core.profile(
-            is_start,
-            profile_prefix,
-            delay_iterations=delay_iterations,
-            max_iterations=max_iterations,
-            profiler_kwargs=profiler_kwargs,
-        )
+    def profile(self, is_start: bool = True) -> None:
+        self.engine_core.profile(is_start)
 
-    def reset_mm_cache(self) -> None:
-        self.engine_core.reset_mm_cache()
+    def reset_prefix_cache(self) -> None:
+        self.engine_core.reset_prefix_cache()
 
-    def reset_prefix_cache(
-        self, reset_running_requests: bool = False, reset_connector: bool = False
-    ) -> bool:
-        return self.engine_core.reset_prefix_cache(
-            reset_running_requests, reset_connector
-        )
+    def sleep(self, level: int = 1) -> None:
+        self.engine_core.sleep(level)
 
-    def reset_encoder_cache(self) -> None:
-        self.engine_core.reset_encoder_cache()
-
-    def sleep(
-        self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
-    ) -> None:
-        if mode == "wait":
-            raise ValueError("'wait' pause mode is not supported in inproc-engine mode")
-        result = self.engine_core.sleep(level, mode, reset_connector)
-        assert result is None
-
-    def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
-        self.engine_core.release_kv_cache_memory(reset_connector)
-
-    def wake_up(self, tags: list[str] | None = None) -> bool:
-        return self.engine_core.wake_up(tags)
+    def wake_up(self, tags: Optional[list[str]] = None) -> None:
+        self.engine_core.wake_up(tags)
 
     def is_sleeping(self) -> bool:
         return self.engine_core.is_sleeping()
 
     def execute_dummy_batch(self) -> None:
         self.engine_core.execute_dummy_batch()
-
-    def set_weight_version(self, weight_version: str) -> None:
-        self.engine_core.set_weight_version(weight_version)
-
-    def get_weight_version(self) -> str:
-        return self.engine_core.get_weight_version()
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.engine_core.add_lora(lora_request)
@@ -529,133 +240,119 @@ class InprocClient(EngineCoreClient):
     def pin_lora(self, lora_id: int) -> bool:
         return self.engine_core.pin_lora(lora_id)
 
-    def save_sharded_state(
-        self, path: str, pattern: str | None = None, max_size: int | None = None
-    ) -> None:
+    def save_sharded_state(self,
+                           path: str,
+                           pattern: Optional[str] = None,
+                           max_size: Optional[int] = None) -> None:
         self.engine_core.save_sharded_state(path, pattern, max_size)
 
-    def collective_rpc(
-        self,
-        method: str | Callable[..., _R],
-        timeout: float | None = None,
-        args: tuple = (),
-        kwargs: dict[str, Any] | None = None,
-    ) -> list[_R]:
+    def collective_rpc(self,
+                       method: Union[str, Callable[..., _R]],
+                       timeout: Optional[float] = None,
+                       args: tuple = (),
+                       kwargs: Optional[dict[str, Any]] = None) -> list[_R]:
         return self.engine_core.collective_rpc(method, timeout, args, kwargs)
 
-    def dp_engines_running(self) -> bool:
-        return False
+
+class CoreEngine:
+    """One per data parallel rank."""
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        executor_class: type[Executor],
+        log_stats: bool,
+        input_path: str,
+        output_path: str,
+        index: int = 0,
+        local_dp_rank: int = 0,
+    ):
+        self.index = index
+        self.identity = index.to_bytes(length=2, byteorder="little")
+        try:
+            # Start EngineCore in background process.
+            self.proc_handle = BackgroundProcHandle(
+                input_path=input_path,
+                output_path=output_path,
+                process_name=f"EngineCore_{index}",
+                target_fn=EngineCoreProc.run_engine_core,
+                process_kwargs={
+                    "vllm_config": vllm_config,
+                    "dp_rank": index,
+                    "local_dp_rank": local_dp_rank,
+                    "executor_class": executor_class,
+                    "log_stats": log_stats,
+                })
+
+            self.num_reqs_in_flight = 0
+        finally:
+            if not hasattr(self, "num_reqs_in_flight"):
+                # Ensure socket is closed if process fails to start.
+                self.close()
+
+    def close(self):
+        if proc_handle := getattr(self, "proc_handle", None):
+            proc_handle.shutdown()
 
 
-@dataclass(slots=True)
+@dataclass
 class BackgroundResources:
     """Used as a finalizer for clean shutdown, avoiding
     circular reference back to the client object."""
 
-    ctx: zmq.Context
-    # If CoreEngineProcManager, it manages local engines;
-    # if CoreEngineActorManager, it manages all engines.
-    engine_manager: CoreEngineProcManager | CoreEngineActorManager | None = None
-    coordinator: DPCoordinator | None = None
-    output_socket: zmq.Socket | zmq.asyncio.Socket | None = None
-    input_socket: zmq.Socket | zmq.asyncio.Socket | None = None
-    scale_send_socket: zmq.asyncio.Socket | None = None
-    scale_rcv_socket: zmq.asyncio.Socket | None = None
-    stats_update_socket: zmq.asyncio.Socket | None = None
-    output_queue_task: asyncio.Task | None = None
-    stats_update_task: asyncio.Task | None = None
-    shutdown_path: str | None = None
+    ctx: Union[zmq.Context]
+    core_engines: list[CoreEngine] = field(default_factory=list)
+    output_socket: Optional[Union[zmq.Socket, zmq.asyncio.Socket]] = None
+    input_socket: Optional[Union[zmq.Socket, zmq.asyncio.Socket]] = None
+    output_queue_task: Optional[asyncio.Task] = None
+    shutdown_path: Optional[str] = None
 
     # Set if any of the engines are dead. Here so that the output
     # processing threads can access it without holding a ref to the client.
     engine_dead: bool = False
-    # Set when shutdown() was requested, rather than following an engine death.
-    stop_requested: bool = False
 
     def __call__(self):
         """Clean up background resources."""
-        logger.debug_once("[shutdown] MPClient: background resource cleanup start")
+
         self.engine_dead = True
-        if self.engine_manager is not None:
-            self.engine_manager.shutdown(
-                timeout=envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS
-            )
-        if self.coordinator is not None:
-            self.coordinator.shutdown()
+        for core_engine in self.core_engines:
+            core_engine.close()
 
-        if isinstance(self.output_socket, zmq.asyncio.Socket):
-            # Async case.
-            loop = self.output_queue_task._loop if self.output_queue_task else None
+        if self.output_queue_task is not None:
+            self.output_queue_task.cancel()
 
-            sockets = (
-                self.output_socket,
-                self.input_socket,
-                self.scale_send_socket,
-                self.scale_rcv_socket,
-                self.stats_update_socket,
-            )
-
-            tasks = (self.output_queue_task, self.stats_update_task)
-
-            def close_sockets_and_tasks():
-                close_sockets(sockets)
-                for task in tasks:
-                    if task is not None and not task.done():
-                        with contextlib.suppress(Exception):
-                            task.cancel()
-
-            if loop is not None and not loop.is_closed():
-                if in_loop(loop):
-                    close_sockets_and_tasks()
-                else:
-                    loop.call_soon_threadsafe(close_sockets_and_tasks)
-            else:
-                # Loop has been closed, try to clean up directly.
-                del tasks
-                del close_sockets_and_tasks
-                close_sockets(sockets)
-                del self.output_queue_task
-                del self.stats_update_task
-        else:
-            # Sync case.
-
-            # ZMQ context termination can hang if the sockets
-            # aren't explicitly closed first.
-            close_sockets((self.output_socket, self.input_socket))
-
-            if self.shutdown_path is not None:
-                # We must ensure that the sync output socket is
-                # closed cleanly in its own thread.
-                with self.ctx.socket(zmq.PAIR) as shutdown_sender:
-                    shutdown_sender.connect(self.shutdown_path)
-                    # Send shutdown signal.
-                    shutdown_sender.send(b"")
-
-        logger.debug_once("[shutdown] MPClient: background resource cleanup complete")
+        # ZMQ context termination can hang if the sockets
+        # aren't explicitly closed first.
+        if self.output_socket is not None:
+            self.output_socket.close(linger=0)
+        if self.input_socket is not None:
+            self.input_socket.close(linger=0)
+        if self.shutdown_path is not None:
+            # We must ensure that the sync output socket is
+            # closed cleanly in its own thread.
+            with self.ctx.socket(zmq.PAIR) as shutdown_sender:
+                shutdown_sender.connect(self.shutdown_path)
+                # Send shutdown signal.
+                shutdown_sender.send(b'')
 
     def validate_alive(self, frames: Sequence[zmq.Frame]):
-        if len(frames) == 1 and (frames[0].buffer == EngineCoreProc.ENGINE_CORE_DEAD):
+        if len(frames) == 1 and (frames[0].buffer
+                                 == EngineCoreProc.ENGINE_CORE_DEAD):
             self.engine_dead = True
             raise EngineDeadError()
 
 
-@dataclass(slots=True)
-class ElasticScalingCache:
-    existing_core_engines: list[EngineIdentity]
-    num_new_core_engines: int
-    pending_notifications: dict[EEPNotificationType, set[int]]
-
-
 class MPClient(EngineCoreClient):
-    """MPClient: base client for multi-proc EngineCore.
-    EngineCore runs in a background process busy loop, getting
-    new EngineCoreRequests and returning EngineCoreOutputs
+    """
+    MPClient: base client for multi-proc EngineCore.
+        EngineCore runs in a background process busy loop, getting
+        new EngineCoreRequests and returning EngineCoreOutputs
 
-    * pushes EngineCoreRequests via input_socket
-    * pulls EngineCoreOutputs via output_socket
-
-    * AsyncMPClient subclass for AsyncLLM usage
-    * SyncMPClient subclass for LLM usage
+        * pushes EngineCoreRequests via input_socket
+        * pulls EngineCoreOutputs via output_socket
+    
+        * AsyncMPClient subclass for AsyncLLM usage
+        * SyncMPClient subclass for LLM usage
     """
 
     def __init__(
@@ -663,15 +360,11 @@ class MPClient(EngineCoreClient):
         asyncio_mode: bool,
         vllm_config: VllmConfig,
         executor_class: type[Executor],
-        collect_stats: bool,
-        client_addresses: dict[str, Any] | None = None,
-        renderer: BaseRenderer | None = None,
+        log_stats: bool,
     ):
-        self.vllm_config = vllm_config
-        self._renderer: BaseRenderer | None = renderer
-        self._effective_attention_block_sizes: set[int | None] = set()
-        self._kv_event_sources: dict[int, KVEventsConfig] = {}
-        self._kv_cache_groups: list[KVCacheGroupMetadata] = []
+        # Serialization setup.
+        self.encoder = MsgpackEncoder()
+        self.decoder = MsgpackDecoder(EngineCoreOutputs)
 
         # ZMQ setup.
         sync_ctx = zmq.Context(io_threads=2)
@@ -684,368 +377,133 @@ class MPClient(EngineCoreClient):
         self._finalizer = weakref.finalize(self, self.resources)
         success = False
         try:
-            # State used for data parallel.
-            self.engines_running = False
-            parallel_config = vllm_config.parallel_config
-            # Elastic EP can remove a rank and later add it back with the same
-            # identity. The client input ROUTER needs handover to allow the new
-            # engine to replace the dead connection.
-            enable_input_socket_handover = parallel_config.enable_elastic_ep
+            # Paths and sockets for IPC.
+            self.output_path = get_open_zmq_ipc_path()
+            input_path = get_open_zmq_ipc_path()
+            self.input_socket = make_zmq_socket(self.ctx,
+                                                input_path,
+                                                zmq.ROUTER,
+                                                bind=True)
+            self.resources.input_socket = self.input_socket
 
-            self.stats_update_address: str | None = None
-            self.coordinator_input_address: str | None = None
-            self.coordinator_output_address: str | None = None
-            tensor_queue: Queue | None = None
-            if client_addresses:
-                # Engines are managed externally to this client.
-                input_address = client_addresses["input_address"]
-                output_address = client_addresses["output_address"]
-                self.stats_update_address = client_addresses.get("stats_update_address")
-                # Tensor queues passed via client_addresses for multi-API-server case
-                tensor_queue = client_addresses.get("tensor_queue")
-                input_listener = client_addresses.get("input_listener")
-                output_listener = client_addresses.get("output_listener")
-                self.input_socket = self.resources.input_socket = make_zmq_socket(
-                    self.ctx,
-                    input_address,
-                    zmq.ROUTER,
-                    bind=True,
-                    router_handover=enable_input_socket_handover,
-                    listener=input_listener,
-                )
-                self.resources.output_socket = make_zmq_socket(
-                    self.ctx,
-                    output_address,
-                    zmq.PULL,
-                    listener=output_listener,
-                )
+            new_core_engine = lambda index, local_dp_rank=None: CoreEngine(
+                vllm_config, executor_class, log_stats, input_path, self.
+                output_path, index, local_dp_rank)
 
-                # Engines are managed externally: this process does not fork
-                # them, so there is no fork race; start the MM warmup now.
-                self._start_mm_warmup()
-            else:
-                # Engines are managed by this client.
-                bind_addresses = get_engine_zmq_bind_addresses(vllm_config)
-                self.input_socket = self.resources.input_socket = make_zmq_socket(
-                    self.ctx,
-                    bind_addresses.inputs[0],
-                    zmq.ROUTER,
-                    bind=True,
-                    router_handover=enable_input_socket_handover,
-                )
-                self.resources.output_socket = make_zmq_socket(
-                    self.ctx, bind_addresses.outputs[0], zmq.PULL
-                )
+            # Start engine core process(es).
+            self._init_core_engines(vllm_config, new_core_engine,
+                                    self.resources.core_engines)
 
-                # EngineZmqAddresses contains only endpoints resolved by the
-                # sockets that own the bind operation.
-                addresses = EngineZmqAddresses(
-                    inputs=[self.input_socket.getsockopt(zmq.LAST_ENDPOINT).decode()],
-                    outputs=[
-                        self.resources.output_socket.getsockopt(
-                            zmq.LAST_ENDPOINT
-                        ).decode()
-                    ],
-                )
+            # Wait for engine core process(es) to start.
+            self._wait_for_engine_startup()
 
-                with launch_core_engines(
-                    vllm_config, executor_class, collect_stats, addresses
-                ) as engine_launch:
-                    self.resources.coordinator = engine_launch.coordinator
-                    self.resources.engine_manager = engine_launch.engine_manager
-                    coordinator = engine_launch.coordinator
-                    addresses = engine_launch.addresses
-                    tensor_queue = engine_launch.tensor_queue
-                    # Engine-core processes have now all been forked/started
-                    # (CoreEngineProcManager.proc.start()). It is now safe to
-                    # launch the frontend background MM warmup: it must not
-                    # run while fork() is in flight (a live thread holding a
-                    # lock would deadlock the forked child), but the
-                    # engine-core model load (minutes) that follows is exactly
-                    # what the warmup should overlap with.
-                    self._start_mm_warmup()
-
-                self.stats_update_address = addresses.frontend_stats_publish_address
-                if coordinator is not None:
-                    assert self.stats_update_address == (
-                        coordinator.get_stats_publish_address()
-                    )
-
-            self.input_address = self.input_socket.getsockopt_string(zmq.LAST_ENDPOINT)
-            output_socket = self.resources.output_socket
-            assert output_socket is not None
-            self.output_address = output_socket.getsockopt_string(zmq.LAST_ENDPOINT)
-
-            # Serialization setup with tensor queues for multimodal tensor IPC.
-            tensor_ipc_sender: TensorIpcSender | None = None
-            model_config = getattr(vllm_config, "model_config", None)
-            if model_config is not None and model_config.multimodal_config is not None:
-                mm_tensor_ipc = model_config.multimodal_config.mm_tensor_ipc
-                if mm_tensor_ipc == "torch_shm" and tensor_queue is not None:
-                    tensor_ipc_sender = TensorIpcSender(tensor_queue)
-
-            self.encoder = MsgpackEncoder(oob_tensor_consumer=tensor_ipc_sender)
-            self.decoder = MsgpackDecoder(EngineCoreOutputs)
-
-            dp_size = parallel_config.data_parallel_size
-            dp_rank = parallel_config.data_parallel_index
-            dp_local_size = parallel_config.data_parallel_size_local
-            offline_mode = parallel_config.data_parallel_rank_local is not None
-            # Client manages local+remote EngineCores in pure internal LB case.
-            # Client manages local EngineCores in hybrid and external LB case.
-            num_ranks = dp_local_size if parallel_config.local_engines_only else dp_size
-            self.engine_ranks_managed = (
-                [dp_rank] if offline_mode else list(range(dp_rank, dp_rank + num_ranks))
-            )
-            assert parallel_config.data_parallel_size_local <= len(
-                self.engine_ranks_managed
-            )
-
-            # ZMQ identity of each engine that this client will talk to.
-            self.core_engines: list[EngineIdentity] = [
-                rank.to_bytes(2, "little") for rank in self.engine_ranks_managed
-            ]
-
-            # Wait for ready messages from each engine on the input socket.
-            # There is no deadline unless one is set explicitly: the launcher
-            # already aborts startup if a local engine exits.
-            ready_timeout_ms = (
-                envs.VLLM_ENGINE_READY_TIMEOUT_S * 1000
-                if envs.is_set("VLLM_ENGINE_READY_TIMEOUT_S")
-                else None
-            )
-            identities = set(self.core_engines)
-            sync_input_socket = zmq.Socket.shadow(self.input_socket)
-            while identities:
-                if not sync_input_socket.poll(timeout=ready_timeout_ms):
-                    raise TimeoutError(
-                        f"Timed out waiting for engine core processes to "
-                        f"start. This is often caused by slow weight loading "
-                        f"for large models. Waited "
-                        f"{envs.VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
-                        f"VLLM_ENGINE_READY_TIMEOUT_S). To increase the "
-                        f"timeout, set the environment variable: "
-                        f"VLLM_ENGINE_READY_TIMEOUT_S=<seconds>"
-                    )
-                identity, payload = sync_input_socket.recv_multipart()
-                identities.remove(identity)
-                self._apply_ready_response(payload)
-
-            self.core_engine: EngineIdentity = self.core_engines[0]
             self.utility_results: dict[int, AnyFuture] = {}
 
-            # Start monitoring engine core processes for unexpected failures
-            self.start_engine_core_monitor()
+            # Request objects which may contain pytorch-allocated tensors
+            # that we need to keep references to until zmq is done with the
+            # underlying data.
+            self.pending_messages = deque[tuple[zmq.MessageTracker, Any]]()
 
             success = True
         finally:
             if not success:
                 self._finalizer()
 
-    def shutdown(self, timeout: float | None = None) -> None:
-        """Shutdown engine manager under timeout and clean up resources."""
-        if self._finalizer.detach() is not None:
-            self.resources.stop_requested = not self.resources.engine_dead
-            timeout_str = "default" if timeout is None else f"{timeout}s"
-            logger.info("[shutdown] MPClient: start timeout=%s", timeout_str)
-            if self.resources.engine_manager is not None:
-                logger.info_once("[shutdown] MPClient: stopping engine manager")
-                self.resources.engine_manager.shutdown(timeout=timeout)
-                logger.info_once("[shutdown] MPClient: engine manager stopped")
-            logger.info_once("[shutdown] MPClient: cleaning up background resources")
-            self.resources()
-            logger.info_once("[shutdown] MPClient: complete")
+    def _wait_for_engine_startup(self):
+        # Get a sync handle to the socket which can be sync or async.
+        sync_input_socket = zmq.Socket.shadow(self.input_socket)
+
+        # Wait for engine core process(es) to send ready messages.
+        identities = set(eng.index for eng in self.resources.core_engines)
+        poller = zmq.Poller()
+        poller.register(sync_input_socket, zmq.POLLIN)
+        for eng in self.resources.core_engines:
+            poller.register(eng.proc_handle, zmq.POLLIN)
+        while identities:
+            events = poller.poll(STARTUP_POLL_PERIOD_MS)
+            if not events:
+                logger.debug("Waiting for %d core engine proc(s) to start: %s",
+                             len(identities), identities)
+                continue
+            if len(events) > 1 or events[0][0] != sync_input_socket:
+                # One of the core processes exited.
+                raise RuntimeError("Engine core initialization failed. "
+                                   "See root cause above.")
+
+            eng_id_bytes, msg = sync_input_socket.recv_multipart()
+            eng_id = int.from_bytes(eng_id_bytes, byteorder="little")
+            if eng_id not in identities:
+                raise RuntimeError(f"Unexpected or duplicate engine: {eng_id}")
+            if msg != b'READY':
+                raise RuntimeError(f"Engine {eng_id} failed: {msg.decode()}")
+            logger.info("Core engine process %d ready.", eng_id)
+            identities.discard(eng_id)
+
+    def _init_core_engines(
+        self,
+        vllm_config: VllmConfig,
+        new_core_engine: Callable[[int, Optional[int]], CoreEngine],
+        core_engines: list[CoreEngine],
+    ) -> None:
+
+        # Default case - single core engine.
+        core_engine = new_core_engine(
+            vllm_config.parallel_config.data_parallel_rank,
+            vllm_config.parallel_config.data_parallel_rank_local,
+        )
+        core_engines.append(core_engine)
+        self.core_engine = core_engine
+
+    def shutdown(self):
+        # Terminate background resources.
+        self._finalizer()
 
     def _format_exception(self, e: Exception) -> Exception:
         """If errored, use EngineDeadError so root cause is clear."""
-        return (
-            EngineDeadError(suppress_context=True) if self.resources.engine_dead else e
-        )
+        return EngineDeadError(
+            suppress_context=True) if self.resources.engine_dead else e
 
     def ensure_alive(self):
         if self.resources.engine_dead:
             raise EngineDeadError()
 
-    def dp_engines_running(self) -> bool:
-        return self.engines_running
+    def add_pending_message(self, tracker: zmq.MessageTracker, msg: Any):
+        if not tracker.done:
+            self.pending_messages.appendleft((tracker, msg))
 
-    def _start_mm_warmup(self) -> None:
-        # Called once the engine-core process(es) have been created (forked or
-        # externally managed). Overlap the frontend MM warmup with the
-        # engine-core model load. This is a no-op when no renderer was passed
-        # (e.g. text-only serving or tests).
-        if self._renderer is not None:
-            self._renderer.start_mm_warmup_in_background()
-
-    def start_engine_core_monitor(self):
-        """Start a monitor thread for engine core processes."""
-        engine_manager = self.resources.engine_manager
-        if engine_manager is None:
-            # No engine processes to monitor
-            return
-
-        self_ref = weakref.ref(self)
-
-        # Monitor engine core process liveness. If any die unexpectedly,
-        # marks the engine as dead, and shuts down the client.
-        def monitor_engine_cores():
-            engine_manager.monitor_engine_liveness()
-            _self = self_ref()
-            if not _self or not _self._finalizer.alive or _self.resources.engine_dead:
-                return
-            _self.resources.engine_dead = True
-            logger.warning_once(
-                "[shutdown] MPClient: engine core exited unexpectedly; starting cleanup"
-            )
-            _self.shutdown()
-            # Note: For MPClient, we don't have a failure callback mechanism
-            # like MultiprocExecutor, but we set engine_dead flag which will
-            # cause subsequent operations to raise EngineDeadError
-
-        Thread(
-            target=monitor_engine_cores, daemon=True, name="MPClientEngineMonitor"
-        ).start()
-
-    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
-        return self._kv_cache_groups
-
-    def _apply_ready_response(self, payload: bytes) -> None:
-        """Decode an EngineCoreReadyResponse and sync any post-initialization
-        config changes (e.g. auto-fitted max_model_len) back to the frontend."""
-        vllm_config = self.vllm_config
-        response = (
-            msgspec.msgpack.decode(payload, type=EngineCoreReadyResponse)
-            if payload
-            else None
-        )
-        self._effective_attention_block_sizes.add(
-            response.effective_attention_block_size if response is not None else None
-        )
-        sizes = self._effective_attention_block_sizes
-        vllm_config.cache_config.effective_attention_block_size = (
-            next(iter(sizes)) if len(sizes) == 1 else None
-        )
-        if response is None:
-            return
-        if groups := response.kv_cache_groups:
-            if not self._kv_cache_groups:
-                self._kv_cache_groups = groups
-            else:
-                assert groups == self._kv_cache_groups, (
-                    "DP engines reported different KV cache groups"
-                )
-        vllm_config.model_config.max_model_len = min(
-            vllm_config.model_config.max_model_len, response.max_model_len
-        )
-
-        # Setup KV cache config with initialization state from
-        # engine core process. Sum num_gpu_blocks from all engines in DP case.
-        num_gpu_blocks = vllm_config.cache_config.num_gpu_blocks or 0
-        num_gpu_blocks += response.num_gpu_blocks
-        vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
-
-        # Sync block_size: may be enlarged by _align_hybrid_block_size in the
-        # worker for hybrid Mamba models.
-        cache_config = vllm_config.cache_config
-        cache_config.block_size = response.block_size
-        cache_config.mamba_block_size = response.mamba_block_size
-        # Keep these as per-engine cache_config_info values; do not sum across DP.
-        cache_config.kv_cache_size_tokens = (
-            getattr(cache_config, "kv_cache_size_tokens", None)
-            if getattr(cache_config, "kv_cache_size_tokens", None) is not None
-            else response.kv_cache_size_tokens
-        )
-        cache_config.kv_cache_max_concurrency = (
-            getattr(cache_config, "kv_cache_max_concurrency", None)
-            if getattr(cache_config, "kv_cache_max_concurrency", None) is not None
-            else response.kv_cache_max_concurrency
-        )
-
-        # In external DP LB mode, the coordinator address that the
-        # front-end procs connect to is obtained by each engine via it's
-        # initial handshake with the rank 0 front-end.
-        if response.dp_stats_address is not None:
-            if self.stats_update_address is None:
-                self.stats_update_address = response.dp_stats_address
-            else:
-                assert response.dp_stats_address == self.stats_update_address
-
-        if response.kv_events_config is not None:
-            self._kv_event_sources[response.data_parallel_rank] = (
-                response.kv_events_config
-            )
-
-        parallel_config = vllm_config.parallel_config
-        if response.coord_store_port:
-            if parallel_config._coord_store_port:
-                assert response.coord_store_port == parallel_config._coord_store_port
-            else:
-                parallel_config._coord_store_port = response.coord_store_port
-
-        for attribute in (
-            "coordinator_input_address",
-            "coordinator_output_address",
-        ):
-            address = getattr(response, attribute)
-            if address is not None:
-                existing_address = getattr(self, attribute)
-                if existing_address is None:
-                    setattr(self, attribute, address)
-                else:
-                    assert address == existing_address
-
-    def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
-        return dict(self._kv_event_sources)
+    def free_pending_messages(self):
+        while self.pending_messages and self.pending_messages[-1][0].done:
+            self.pending_messages.pop()
 
 
-def _process_utility_output(
-    output: UtilityOutput, utility_results: dict[int, AnyFuture]
-):
-    """Set the result from a utility method in the waiting future."""
+def _process_utility_output(output: UtilityOutput,
+                            utility_results: dict[int, AnyFuture]):
+    """Set the result from a utility method in the waiting future"""
     future = utility_results.pop(output.call_id)
-    failure_message = output.failure_message
-    try:
-        if failure_message is not None:
-            future.set_exception(Exception(failure_message))
-        else:
-            assert output.result is not None
-            future.set_result(output.result.result)
-    except asyncio.InvalidStateError:
-        # This can happen if the future is cancelled due to the
-        # original calling task being cancelled.
-        if failure_message is not None:
-            logger.error(
-                "Cancelled call to utility method failed with error: %s",
-                failure_message,
-            )
+    if output.failure_message is not None:
+        future.set_exception(Exception(output.failure_message))
+    else:
+        future.set_result(output.result)
 
 
 class SyncMPClient(MPClient):
     """Synchronous client for multi-proc EngineCore."""
 
-    @instrument(span_name="SyncMPClient init")
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        executor_class: type[Executor],
-        collect_stats: bool,
-        renderer: BaseRenderer | None = None,
-    ):
+    def __init__(self, vllm_config: VllmConfig, executor_class: type[Executor],
+                 log_stats: bool):
         super().__init__(
             asyncio_mode=False,
             vllm_config=vllm_config,
             executor_class=executor_class,
-            collect_stats=collect_stats,
-            renderer=renderer,
+            log_stats=log_stats,
         )
 
-        self.is_dp = self.vllm_config.parallel_config.data_parallel_size > 1
-        self.outputs_queue = queue.Queue[EngineCoreOutputs | Exception]()
+        self.outputs_queue = queue.Queue[Union[EngineCoreOutputs, Exception]]()
 
         # Ensure that the outputs socket processing thread does not have
         # a ref to the client which prevents gc.
         ctx = self.ctx
-        out_socket = self.resources.output_socket
+        output_path = self.output_path
         decoder = self.decoder
         utility_results = self.utility_results
         outputs_queue = self.outputs_queue
@@ -1055,13 +513,13 @@ class SyncMPClient(MPClient):
         resources.shutdown_path = shutdown_path
 
         def process_outputs_socket():
-            assert isinstance(out_socket, zmq.Socket)
             shutdown_socket = ctx.socket(zmq.PAIR)
+            out_socket = make_zmq_socket(ctx, output_path, zmq.constants.PULL)
             try:
                 shutdown_socket.bind(shutdown_path)
                 poller = zmq.Poller()
-                poller.register(shutdown_socket, zmq.POLLIN)
-                poller.register(out_socket, zmq.POLLIN)
+                poller.register(shutdown_socket)
+                poller.register(out_socket)
                 while True:
                     socks = poller.poll()
                     if not socks:
@@ -1072,9 +530,10 @@ class SyncMPClient(MPClient):
 
                     frames = out_socket.recv_multipart(copy=False)
                     resources.validate_alive(frames)
-                    outputs: EngineCoreOutputs = decoder.decode(frames)
+                    outputs = decoder.decode(frames)
                     if outputs.utility_output:
-                        _process_utility_output(outputs.utility_output, utility_results)
+                        _process_utility_output(outputs.utility_output,
+                                                utility_results)
                     else:
                         outputs_queue.put_nowait(outputs)
             except Exception as e:
@@ -1085,86 +544,56 @@ class SyncMPClient(MPClient):
                 out_socket.close(linger=0)
 
         # Process outputs from engine in separate thread.
-        self.output_queue_thread = Thread(
-            target=process_outputs_socket,
-            name="EngineCoreOutputQueueThread",
-            daemon=True,
-        )
+        self.output_queue_thread = Thread(target=process_outputs_socket,
+                                          name="EngineCoreOutputQueueThread",
+                                          daemon=True)
         self.output_queue_thread.start()
-
-        # The thread takes on responsibility for closing the socket.
-        self.resources.output_socket = None
 
     def get_output(self) -> EngineCoreOutputs:
         # If an exception arises in process_outputs_socket task,
         # it is forwarded to the outputs_queue so we can raise it
         # from this (run_output_handler) task to shut down the server.
         outputs = self.outputs_queue.get()
-
         if isinstance(outputs, Exception):
             raise self._format_exception(outputs) from None
-        if outputs.wave_complete is not None:
-            self.engines_running = False
         return outputs
 
     def _send_input(self, request_type: EngineCoreRequestType, request: Any):
         self.ensure_alive()
+        self.free_pending_messages()
         # (Identity, RequestType, SerializedRequest)
-        msg = (self.core_engine, request_type.value, *self.encoder.encode(request))
-        # Any zero-copy tensor/ndarray frames are kept alive by zmq itself
-        # until it's finished sending them (there is a ref chain from the underlying
-        # memoryview back to the original owning tensor/ndarray).
-        self.input_socket.send_multipart(msg, copy=False)
+        msg = (self.core_engine.identity, request_type.value,
+               *self.encoder.encode(request))
+
+        if len(msg) <= 3:
+            # No auxiliary buffers => no tensor backing buffers in request.
+            self.input_socket.send_multipart(msg, copy=False)
+            return
+
+        tracker = self.input_socket.send_multipart(msg, copy=False, track=True)
+        self.add_pending_message(tracker, request)
 
     def call_utility(self, method: str, *args) -> Any:
         call_id = uuid.uuid1().int >> 64
         future: Future[Any] = Future()
         self.utility_results[call_id] = future
-        self._send_input(EngineCoreRequestType.UTILITY, (0, call_id, method, args))
+        self._send_input(EngineCoreRequestType.UTILITY,
+                         (call_id, method, args))
 
         return future.result()
 
-    def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
-        return self.call_utility("get_supported_tasks")
-
     def add_request(self, request: EngineCoreRequest) -> None:
-        if self.is_dp:
-            self.engines_running = True
-        self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
+        self._send_input(EngineCoreRequestType.ADD, request)
 
     def abort_requests(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:
             self._send_input(EngineCoreRequestType.ABORT, request_ids)
 
-    def profile(
-        self,
-        is_start: bool = True,
-        profile_prefix: str | None = None,
-        delay_iterations: int | None = None,
-        max_iterations: int | None = None,
-        profiler_kwargs: dict | None = None,
-    ) -> None:
-        self.call_utility(
-            "profile",
-            is_start,
-            profile_prefix,
-            delay_iterations,
-            max_iterations,
-            profiler_kwargs,
-        )
+    def profile(self, is_start: bool = True) -> None:
+        self.call_utility("profile", is_start)
 
-    def reset_mm_cache(self) -> None:
-        self.call_utility("reset_mm_cache")
-
-    def reset_prefix_cache(
-        self, reset_running_requests: bool = False, reset_connector: bool = False
-    ) -> bool:
-        return self.call_utility(
-            "reset_prefix_cache", reset_running_requests, reset_connector
-        )
-
-    def reset_encoder_cache(self) -> None:
-        self.call_utility("reset_encoder_cache")
+    def reset_prefix_cache(self) -> None:
+        self.call_utility("reset_prefix_cache")
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.call_utility("add_lora", lora_request)
@@ -1178,16 +607,11 @@ class SyncMPClient(MPClient):
     def pin_lora(self, lora_id: int) -> bool:
         return self.call_utility("pin_lora", lora_id)
 
-    def sleep(
-        self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
-    ) -> None:
-        self.call_utility("sleep", level, mode, reset_connector)
+    def sleep(self, level: int = 1) -> None:
+        self.call_utility("sleep", level)
 
-    def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
-        self.call_utility("release_kv_cache_memory", reset_connector)
-
-    def wake_up(self, tags: list[str] | None = None) -> bool:
-        return self.call_utility("wake_up", tags)
+    def wake_up(self, tags: Optional[list[str]] = None) -> None:
+        self.call_utility("wake_up", tags)
 
     def is_sleeping(self) -> bool:
         return self.call_utility("is_sleeping")
@@ -1195,61 +619,35 @@ class SyncMPClient(MPClient):
     def execute_dummy_batch(self) -> None:
         self.call_utility("execute_dummy_batch")
 
-    def set_weight_version(self, weight_version: str) -> None:
-        self.call_utility("set_weight_version", weight_version)
+    def collective_rpc(self,
+                       method: Union[str, Callable[..., _R]],
+                       timeout: Optional[float] = None,
+                       args: tuple = (),
+                       kwargs: Optional[dict[str, Any]] = None) -> list[_R]:
+        return self.call_utility("collective_rpc", method, timeout, args,
+                                 kwargs)
 
-    def get_weight_version(self) -> str:
-        return self.call_utility("get_weight_version")
-
-    def collective_rpc(
-        self,
-        method: str | Callable[..., _R],
-        timeout: float | None = None,
-        args: tuple = (),
-        kwargs: dict[str, Any] | None = None,
-    ) -> list[_R]:
-        return self.call_utility("collective_rpc", method, timeout, args, kwargs)
-
-    def save_sharded_state(
-        self, path: str, pattern: str | None = None, max_size: int | None = None
-    ) -> None:
+    def save_sharded_state(self,
+                           path: str,
+                           pattern: Optional[str] = None,
+                           max_size: Optional[int] = None) -> None:
         self.call_utility("save_sharded_state", path, pattern, max_size)
 
 
 class AsyncMPClient(MPClient):
     """Asyncio-compatible client for multi-proc EngineCore."""
 
-    @instrument(span_name="AsyncMPClient init")
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        executor_class: type[Executor],
-        collect_stats: bool,
-        client_addresses: dict[str, Any] | None = None,
-        client_count: int = 1,
-        client_index: int = 0,
-        renderer: BaseRenderer | None = None,
-    ):
+    def __init__(self, vllm_config: VllmConfig, executor_class: type[Executor],
+                 log_stats: bool):
         super().__init__(
             asyncio_mode=True,
             vllm_config=vllm_config,
             executor_class=executor_class,
-            collect_stats=collect_stats,
-            client_addresses=client_addresses,
-            renderer=renderer,
+            log_stats=log_stats,
         )
 
-        self.client_count = client_count
-        self.client_index = client_index
-        self.outputs_queue = asyncio.Queue[EngineCoreOutputs | Exception]()
-
-        # locally-cached engine status
-        self._engine_status: dict[int, dict] = {}
-        if self.vllm_config.parallel_config.enable_fault_tolerance:
-            self._engine_status = {
-                rank: {"id": rank, "status": "healthy"}
-                for rank in self.engine_ranks_managed
-            }
+        self.outputs_queue = asyncio.Queue[Union[EngineCoreOutputs,
+                                                 Exception]]()
         try:
             # If we are running in an asyncio event loop, start the queue task.
             # Otherwise, it will be started lazily. If it is not started here,
@@ -1270,16 +668,15 @@ class AsyncMPClient(MPClient):
         decoder = self.decoder
         utility_results = self.utility_results
         outputs_queue = self.outputs_queue
-        output_handler: (
-            Callable[[AsyncMPClient, EngineCoreOutputs], Awaitable[None]] | None
-        ) = getattr(self.__class__, "process_engine_outputs", None)
-        _self_ref = weakref.ref(self)
-        output_socket = resources.output_socket
-        assert output_socket is not None
-
-        notification_callback_handler: (
-            Callable[[AsyncMPClient, Sequence[Any]], Any] | None
-        ) = getattr(self.__class__, "eep_process_engine_core_notification", None)
+        output_handler: Optional[Callable[[AsyncMPClient, EngineCoreOutputs],
+                                          Awaitable[None]]] = getattr(
+                                              self.__class__,
+                                              "process_engine_outputs", None)
+        _self_ref = weakref.ref(self) if output_handler else None
+        output_path = self.output_path
+        output_socket = make_zmq_socket(self.ctx, output_path,
+                                        zmq.constants.PULL)
+        resources.output_socket = output_socket
 
         async def process_outputs_socket():
             try:
@@ -1288,34 +685,8 @@ class AsyncMPClient(MPClient):
                     resources.validate_alive(frames)
                     outputs: EngineCoreOutputs = decoder.decode(frames)
                     if outputs.utility_output:
-                        if (
-                            outputs.utility_output.call_id == EEP_NOTIFICATION_CALL_ID
-                            and notification_callback_handler is not None
-                        ):
-                            assert _self_ref is not None
-                            _self = _self_ref()
-                            if not _self:
-                                return
-                            if outputs.utility_output.result is None:
-                                continue
-                            notification_data = outputs.utility_output.result.result
-                            assert isinstance(notification_data, Sequence)
-                            assert len(notification_data) == 2
-                            asyncio.create_task(
-                                notification_callback_handler(_self, notification_data)
-                            )
-                        elif outputs.utility_output.call_id == FT_STATUS_CALL_ID:
-                            _self = _self_ref()
-                            if not _self:
-                                return
-                            if outputs.utility_output.result is not None:
-                                _self._engine_status[outputs.engine_index] = (
-                                    outputs.utility_output.result.result
-                                )
-                        else:
-                            _process_utility_output(
-                                outputs.utility_output, utility_results
-                            )
+                        _process_utility_output(outputs.utility_output,
+                                                utility_results)
                         continue
 
                     if output_handler is not None:
@@ -1330,12 +701,9 @@ class AsyncMPClient(MPClient):
                         outputs_queue.put_nowait(outputs)
             except Exception as e:
                 outputs_queue.put_nowait(e)
-            except asyncio.CancelledError:
-                outputs_queue.put_nowait(EngineDeadError())
 
         resources.output_queue_task = asyncio.create_task(
-            process_outputs_socket(), name="EngineCoreOutputQueueTask"
-        )
+            process_outputs_socket(), name="EngineCoreOutputQueueTask")
 
     async def get_output_async(self) -> EngineCoreOutputs:
         self._ensure_output_queue_task()
@@ -1348,169 +716,86 @@ class AsyncMPClient(MPClient):
             raise self._format_exception(outputs) from None
         return outputs
 
-    def _send_input(
-        self,
-        request_type: EngineCoreRequestType,
-        request: Any,
-        engine: EngineIdentity | None = None,
-    ) -> Awaitable[Any]:
+    def _send_input(self,
+                    request_type: EngineCoreRequestType,
+                    request: Any,
+                    engine: Optional[CoreEngine] = None) -> Awaitable[Any]:
+        self.ensure_alive()
         if engine is None:
             engine = self.core_engine
 
         message = (request_type.value, *self.encoder.encode(request))
-        return self._send_input_message(message, engine)
+        return self._send_input_message(message, engine, request)
 
-    def _send_input_message(
-        self, message: tuple[bytestr, ...], engine: EngineIdentity
-    ) -> Awaitable[Any]:
+    def _send_input_message(self, message: tuple[bytestr,
+                                                 ...], engine: CoreEngine,
+                            objects: Any) -> Awaitable[Any]:
+        """
+        objects is a reference to retain until zmq is finished with the
+        buffers, in case they were extracted from tensors in the request.
+        """
         self.ensure_alive()
-        # Any zero-copy tensor/ndarray frames are kept alive by zmq itself
-        # until it's finished sending them (there is a ref chain from the underlying
-        # memoryview back to the original owning tensor/ndarray).
-        return self.input_socket.send_multipart((engine,) + message, copy=False)
+        self.free_pending_messages()
+
+        msg = (engine.identity, ) + message
+        if not objects or len(msg) <= 3:
+            # No auxiliary buffers => no tensor backing buffers in request.
+            return self.input_socket.send_multipart(msg, copy=False)
+
+        future: asyncio.Future[zmq.MessageTracker]
+        future = self.input_socket.send_multipart(msg, copy=False, track=True)
+
+        def add_pending(f: asyncio.Future[zmq.MessageTracker]):
+            with contextlib.suppress(BaseException):
+                self.add_pending_message(f.result(), objects)
+
+        future.add_done_callback(add_pending)
+        return future
 
     async def call_utility_async(self, method: str, *args) -> Any:
-        return await self._call_utility_async(method, *args, engine=self.core_engine)
+        return await self._call_utility_async(method,
+                                              *args,
+                                              engine=self.core_engine)
 
-    async def call_utility_all_async(self, method: str, *args) -> list[Any]:
-        # Like the Rust client's call_utility: one result per managed engine.
-        return await asyncio.gather(
-            *[
-                self._call_utility_async(method, *args, engine=engine)
-                for engine in self.core_engines
-            ]
-        )
-
-    async def call_utility_consensus_async(self, method: str, *args) -> Any:
-        results = await self.call_utility_all_async(method, *args)
-        if any(result != results[0] for result in results):
-            raise RuntimeError(
-                f"Engines returned different {method} results: {results}"
-            )
-        return results[0]
-
-    async def _call_utility_async(
-        self, method: str, *args, engine: EngineIdentity
-    ) -> Any:
+    async def _call_utility_async(self, method: str, *args,
+                                  engine: CoreEngine) -> Any:
         call_id = uuid.uuid1().int >> 64
         future = asyncio.get_running_loop().create_future()
         self.utility_results[call_id] = future
-        message = (
-            EngineCoreRequestType.UTILITY.value,
-            *self.encoder.encode((self.client_index, call_id, method, args)),
-        )
-        await self._send_input_message(message, engine)
+        message = (EngineCoreRequestType.UTILITY.value, *self.encoder.encode(
+            (call_id, method, args)))
+        await self._send_input_message(message, engine, args)
         self._ensure_output_queue_task()
         return await future
 
-    async def get_supported_tasks_async(self) -> tuple[SupportedTask, ...]:
-        return await self.call_utility_async("get_supported_tasks")
-
     async def add_request_async(self, request: EngineCoreRequest) -> None:
-        request.client_index = self.client_index
-        await self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
+        await self._send_input(EngineCoreRequestType.ADD, request)
         self._ensure_output_queue_task()
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:
             await self._send_input(EngineCoreRequestType.ABORT, request_ids)
 
-    async def pause_scheduler_async(
-        self, mode: PauseMode = "abort", clear_cache: bool = True
-    ) -> None:
-        await self.call_utility_async("pause_scheduler", mode, clear_cache)
+    async def profile_async(self, is_start: bool = True) -> None:
+        await self.call_utility_async("profile", is_start)
 
-    async def pause_generation_async(
-        self, mode: PauseMode = "abort", clear_cache: bool = True
-    ) -> None:
-        await self.call_utility_async("pause_generation", mode, clear_cache)
+    async def reset_prefix_cache_async(self) -> None:
+        await self.call_utility_async("reset_prefix_cache")
 
-    async def resume_scheduler_async(self) -> None:
-        await self.call_utility_async("resume_scheduler")
+    async def sleep_async(self, level: int = 1) -> None:
+        await self.call_utility_async("sleep", level)
 
-    async def is_scheduler_paused_async(self) -> bool:
-        return await self.call_utility_consensus_async("is_scheduler_paused")
-
-    async def profile_async(
-        self,
-        is_start: bool = True,
-        profile_prefix: str | None = None,
-        delay_iterations: int | None = None,
-        max_iterations: int | None = None,
-        profiler_kwargs: dict | None = None,
-    ) -> None:
-        await self.call_utility_async(
-            "profile",
-            is_start,
-            profile_prefix,
-            delay_iterations,
-            max_iterations,
-            profiler_kwargs,
-        )
-
-    async def reset_mm_cache_async(self) -> None:
-        await self.call_utility_async("reset_mm_cache")
-
-    async def reset_prefix_cache_async(
-        self, reset_running_requests: bool = False, reset_connector: bool = False
-    ) -> bool:
-        return all(
-            await self.call_utility_all_async(
-                "reset_prefix_cache", reset_running_requests, reset_connector
-            )
-        )
-
-    async def reset_encoder_cache_async(self) -> None:
-        await self.call_utility_async("reset_encoder_cache")
-
-    async def sleep_async(
-        self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
-    ) -> None:
-        await self.call_utility_async("sleep", level, mode, reset_connector)
-
-    async def release_kv_cache_memory_async(self, reset_connector: bool = True) -> None:
-        await self.call_utility_async("release_kv_cache_memory", reset_connector)
-
-    async def wake_up_async(self, tags: list[str] | None = None) -> bool:
-        return all(await self.call_utility_all_async("wake_up", tags))
+    async def wake_up_async(self, tags: Optional[list[str]] = None) -> None:
+        await self.call_utility_async("wake_up", tags)
 
     async def is_sleeping_async(self) -> bool:
-        return await self.call_utility_consensus_async("is_sleeping")
-
-    async def checkpoint_prepare_async(
-        self, mode: PauseMode, release_weights: bool = False
-    ) -> str | None:
-        return await self.call_utility_async(
-            "checkpoint_prepare", mode, release_weights
-        )
-
-    async def checkpoint_restore_async(self) -> None:
-        await self.call_utility_async("checkpoint_restore")
-
-    async def checkpoint_state_async(self) -> tuple[CheckpointState, str | None]:
-        state, error = await self.call_utility_async("checkpoint_state")
-        return CheckpointState(state), error
+        return await self.call_utility_async("is_sleeping")
 
     async def execute_dummy_batch_async(self) -> None:
         await self.call_utility_async("execute_dummy_batch")
 
-    def get_engine_ranks(self) -> list[int]:
-        return [int.from_bytes(engine, "little") for engine in self.core_engines]
-
-    async def check_health_generate_async(self, engine_rank: int) -> EngineHealthState:
-        state = await self._call_utility_async(
-            "check_health_generate", engine=engine_rank.to_bytes(2, "little")
-        )
-        return EngineHealthState(state)
-
-    async def set_weight_version_async(self, weight_version: str) -> None:
-        await self.call_utility_async("set_weight_version", weight_version)
-
-    async def get_weight_version_async(self) -> str:
-        return await self.call_utility_consensus_async("get_weight_version")
-
     async def add_lora_async(self, lora_request: LoRARequest) -> bool:
-        return await self.call_utility_consensus_async("add_lora", lora_request)
+        return await self.call_utility_async("add_lora", lora_request)
 
     async def remove_lora_async(self, lora_id: int) -> bool:
         return await self.call_utility_async("remove_lora", lora_id)
@@ -1521,809 +806,137 @@ class AsyncMPClient(MPClient):
     async def pin_lora_async(self, lora_id: int) -> bool:
         return await self.call_utility_async("pin_lora", lora_id)
 
-    async def save_sharded_state_async(
-        self, path: str, pattern: str | None = None, max_size: int | None = None
-    ) -> None:
-        await self.call_utility_async("save_sharded_state", path, pattern, max_size)
+    async def save_sharded_state_async(self,
+                                       path: str,
+                                       pattern: Optional[str] = None,
+                                       max_size: Optional[int] = None) -> None:
+        await self.call_utility_async("save_sharded_state", path, pattern,
+                                      max_size)
 
     async def collective_rpc_async(
-        self,
-        method: str | Callable[..., _R],
-        timeout: float | None = None,
-        args: tuple = (),
-        kwargs: dict[str, Any] | None = None,
-    ) -> list[_R]:
-        per_engine = await self.call_utility_all_async(
-            "collective_rpc", method, timeout, args, kwargs
-        )
-        return [result for workers in per_engine for result in workers]
-
-    async def stage_weights_async(self, update_info: Any) -> None:
-        # Every engine, as the status poll checks every engine.
-        await self.call_utility_all_async(
-            "collective_rpc", "stage_weights", None, (), {"update_info": update_info}
-        )
-
-    async def staging_status_async(self) -> list[tuple[bool, str | None]]:
-        """`staging_status` of every worker of every engine."""
-        per_engine = await self.call_utility_all_async(
-            "collective_rpc", "staging_status", None, (), None
-        )
-        return [status for workers in per_engine for status in workers]
-
-    async def compute_weight_checksums_async(
-        self, model: str = "target"
-    ) -> list[dict[str, str]]:
-        per_engine = await self.call_utility_all_async(
-            "compute_weight_checksums", model
-        )
-        return [worker for workers in per_engine for worker in workers]
-
-    async def handle_fault(
-        self, ft_request: FaultToleranceRequest
-    ) -> FaultToleranceResult:
-        status = self._engine_status[self.engine_ranks_managed[0]]
-        is_pause = ft_request.instruction == "pause"
-        if is_pause and status["status"] != "healthy":
-            return FaultToleranceResult(
-                request_id=ft_request.request_id,
-                success=False,
-                reason=f"cannot pause: status is {status['status'].upper()}",
-            )
-
-        # Reject a second recovery while one is in flight
-        if status.get("ft_state") == "recovering":
-            return FaultToleranceResult(
-                request_id=ft_request.request_id,
-                success=False,
-                reason="another recovery is in progress",
-            )
-
-        if not is_pause:
-            status["ft_state"] = "recovering"
-            status["last_ft_request_id"] = ft_request.request_id
-            status.pop("ft_error", None)
-
-        try:
-            res = await self.call_utility_async(FT_UTILITY_METHOD, ft_request)
-            result = msgspec.convert(res, FaultToleranceResult)
-        except Exception as e:
-            result = FaultToleranceResult(ft_request.request_id, False, str(e))
-
-        if not result.success and not is_pause:
-            # Status pushes replace the cached entry; re-read before recording.
-            status = self._engine_status[self.engine_ranks_managed[0]]
-            status["ft_state"] = "failed"
-            status["last_ft_request_id"] = result.request_id
-            status["ft_error"] = result.reason
-
-        return result
-
-    @property
-    def engine_status(self) -> dict:
-        """Cached FT status entry of the managed engine."""
-        return self._engine_status.get(self.engine_ranks_managed[0], {})
-
-    async def get_status(self):
-        return {
-            "schema_version": 1,
-            "total_engines": len(self.engine_ranks_managed),
-            "engines": list(self._engine_status.values()),
-        }
+            self,
+            method: Union[str, Callable[..., _R]],
+            timeout: Optional[float] = None,
+            args: tuple = (),
+            kwargs: Optional[dict[str, Any]] = None) -> list[_R]:
+        return await self.call_utility_async("collective_rpc", method, timeout,
+                                             args, kwargs)
 
 
 class DPAsyncMPClient(AsyncMPClient):
     """Asyncio-compatible client for multi-proc, multi-engine (data parallel)
-    EngineCore. Assumes external load-balancing by default."""
+    EngineCore."""
 
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        executor_class: type[Executor],
-        collect_stats: bool,
-        client_addresses: dict[str, Any] | None = None,
-        client_count: int = 1,
-        client_index: int = 0,
-        renderer: BaseRenderer | None = None,
-    ):
+    def __init__(self, vllm_config: VllmConfig, executor_class: type[Executor],
+                 log_stats: bool):
+
         self.current_wave = 0
-        parallel_config = vllm_config.parallel_config
-        self.external_eep_coordinator: ExternalElasticEPScaleCoordinator | None = None
-        if parallel_config.enable_elastic_ep and (
-            parallel_config.data_parallel_external_lb
-        ):
-            self.external_eep_coordinator = ExternalElasticEPScaleCoordinator(self)
+        self.engines_running = False
+        self.reqs_in_flight: dict[str, CoreEngine] = {}
 
-        super().__init__(
-            vllm_config,
-            executor_class,
-            collect_stats,
-            client_addresses,
-            client_count,
-            client_index,
-            renderer,
-        )
-
-        # List of [waiting, running, kv_cache_usage] per engine.
-        # Used only by DPLBAsyncMPClient subclass.
-        self.lb_engines: list[list[int | float]] = [
-            [0, 0, 0.0] for _ in self.core_engines
-        ]
-
-        self.eep_scaling_cache: ElasticScalingCache | None = None
-
-        self.scale_sock_addr = get_open_zmq_inproc_path()
-        self.scale_send_socket = self.resources.scale_send_socket = make_zmq_socket(
-            self.ctx, self.scale_sock_addr, zmq.PAIR, bind=True
-        )
-        try:
-            # If we are running in an asyncio event loop, start the stats task.
-            # Otherwise, it will be started lazily.
-            asyncio.get_running_loop()
-            self._ensure_stats_update_task()
-        except RuntimeError:
-            pass
-
-    def _ensure_stats_update_task(self):
-        resources = self.resources
-        if resources.stats_update_task is not None:
-            return
-
-        assert self.stats_update_address is not None
-        stats_addr: str = self.stats_update_address
-        assert len(self.engine_ranks_managed) > 0
-
-        async def run_engine_stats_update_task():
-            with (
-                make_zmq_socket(self.ctx, stats_addr, zmq.XSUB, linger=0) as socket,
-                make_zmq_socket(
-                    self.ctx, self.scale_sock_addr, zmq.PAIR, bind=False, linger=0
-                ) as scale_rcv_socket,
-            ):
-                assert isinstance(socket, zmq.asyncio.Socket)
-                assert isinstance(scale_rcv_socket, zmq.asyncio.Socket)
-                self.resources.stats_update_socket = socket
-                self.resources.scale_rcv_socket = scale_rcv_socket
-                # Send subscription message.
-                await socket.send(b"\x01")
-
-                poller = zmq.asyncio.Poller()
-                poller.register(socket, zmq.POLLIN)
-                poller.register(scale_rcv_socket, zmq.POLLIN)
-
-                while True:
-                    events = dict(await poller.poll())
-                    if scale_rcv_socket in events:
-                        buf = scale_rcv_socket.recv(flags=zmq.NOBLOCK).result()
-                        msg_type, new_engine_count = msgspec.msgpack.decode(buf)
-                        assert msg_type == "SCALE_ELASTIC_EP"
-                        # Update engine_ranks_managed and count_slice
-                        parallel_config = self.vllm_config.parallel_config
-                        dp_size = parallel_config.data_parallel_size
-                        dp_rank = parallel_config.data_parallel_rank
-                        assert dp_rank == 0
-                        assert dp_size == new_engine_count
-                        assert not parallel_config.data_parallel_hybrid_lb
-                        # External LB clients continue to manage only local ranks.
-                        if not parallel_config.data_parallel_external_lb:
-                            self.engine_ranks_managed = list(range(dp_size))
-                            if len(self.lb_engines) < new_engine_count:
-                                self.lb_engines += [
-                                    [0, 0, 0.0]
-                                    for _ in range(
-                                        new_engine_count - len(self.lb_engines)
-                                    )
-                                ]
-                            else:
-                                self.lb_engines = self.lb_engines[:new_engine_count]
-                        # Forward the scale notification to the coordinator.
-                        await socket.send(buf)
-                        continue
-
-                    buf = None
-                    while True:
-                        # Drain all stats events (we only care about latest).
-                        future: asyncio.Future[bytes] = socket.recv(flags=zmq.NOBLOCK)
-                        if isinstance(future.exception(), zmq.Again):
-                            break
-                        buf = future.result()
-                    if buf is None:
-                        continue
-
-                    # Update local load-balancing state.
-                    counts, wave, running = msgspec.msgpack.decode(buf)
-                    self.current_wave = wave
-                    self.engines_running = running
-                    if counts is not None:
-                        # Running and waiting counts are global from the
-                        # Coordinator including all EngineCores. Slice to get
-                        # just the cores managed by this client.
-                        ranks = self.engine_ranks_managed
-                        count_slice = slice(ranks[0], ranks[-1] + 1)
-                        sliced_counts = counts[count_slice]
-                        self.lb_engines = sliced_counts
-                        logger.debug(
-                            "Received counts: %s (%s)", sliced_counts, count_slice
-                        )
-
-        resources.stats_update_task = asyncio.create_task(
-            run_engine_stats_update_task()
-        )
-
-    async def add_request_async(self, request: EngineCoreRequest) -> None:
-        self._ensure_stats_update_task()
-
-        request.current_wave = self.current_wave
-        request.client_index = self.client_index
-
-        # The engine that receives it wakes the other ranks if they are idle.
-        chosen_engine = self.get_core_engine_for_request(request)
-        request = _with_packed_prompt(request)
-        await self._send_input(EngineCoreRequestType.ADD, request, chosen_engine)
-
-        self._ensure_output_queue_task()
-
-    def get_core_engine_for_request(self, request: EngineCoreRequest):
-        return self.core_engine
-
-    def _eep_commit_pause_mode(self) -> PauseMode:
-        from vllm.distributed.elastic_ep.elastic_execute import (
-            can_reuse_fused_moe_kernel,
-        )
-
-        # The runner re-warms through the request pool, so running requests must
-        # finish first while new ones stay queued in the scheduler.
-        if not can_reuse_fused_moe_kernel(self.vllm_config.parallel_config):
-            return "wait"
-        return "keep"
-
-    def _setup_elastic_ep_reconfig_bootstrap(self) -> tuple[str, int]:
-        from vllm.distributed.utils import create_tcp_store
-        from vllm.utils.network_utils import get_open_ports_list
-
-        parallel_config = self.vllm_config.parallel_config
-        parallel_config._data_parallel_master_port_list = get_open_ports_list(5)
-        parallel_config.data_parallel_master_port = (
-            parallel_config._data_parallel_master_port_list.pop()
-        )
-
-        ip = parallel_config.data_parallel_master_ip
-        store = create_tcp_store(
-            ip,
-            0,
-            is_master=True,
-            world_size=-1,
-            wait_for_workers=False,
-        )
-        parallel_config._coord_store_port = store.port
-        self._coord_store = store
-        return ip, store.port
-
-    @staticmethod
-    async def eep_process_engine_core_notification(
-        self: "DPAsyncMPClient", notification_data: tuple[str, int]
-    ) -> None:
-        if self.external_eep_coordinator is not None:
-            await self.external_eep_coordinator.process_engine_core_notification(
-                notification_data
-            )
-
-    def _get_external_eep_coordinator(self) -> ExternalElasticEPScaleCoordinator:
-        parallel_config = self.vllm_config.parallel_config
-        if not parallel_config.enable_elastic_ep:
-            raise NotImplementedError(
-                "Elastic EP scaling requires enable_elastic_ep=True."
-            )
-        if not parallel_config.data_parallel_external_lb:
-            raise NotImplementedError(
-                "DPAsyncMPClient only supports Elastic EP scaling in external "
-                "load-balancer mode."
-            )
-        coordinator = self.external_eep_coordinator
-        assert coordinator is not None
-        return coordinator
-
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
-        cur_data_parallel_size = self.vllm_config.parallel_config.data_parallel_size
-
-        assert new_data_parallel_size != cur_data_parallel_size, (
-            f"new_data_parallel_size {new_data_parallel_size} must be "
-            f"different from cur_data_parallel_size {cur_data_parallel_size}"
-        )
-        await self._get_external_eep_coordinator().prepare(
-            cur_data_parallel_size, new_data_parallel_size
-        )
-
-    async def commit_elastic_ep(self) -> None:
-        await self._get_external_eep_coordinator().commit()
-
-    async def abort_external_elastic_ep(self, error: str) -> None:
-        self._get_external_eep_coordinator().abort(error)
-
-    async def get_external_elastic_ep_status(
-        self,
-    ) -> dict[str, str | int | None] | None:
-        coordinator = self.external_eep_coordinator
-        return (
-            None
-            if coordinator is None
-            else await asyncio.to_thread(coordinator.get_status)
-        )
-
-
-class DPLBAsyncMPClient(DPAsyncMPClient):
-    """Asyncio-compatible client for multi-proc, multi-engine (data parallel)
-    EngineCore. Load-balances between multiple engine processes."""
-
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        executor_class: type[Executor],
-        collect_stats: bool,
-        client_addresses: dict[str, Any] | None = None,
-        client_count: int = 1,
-        client_index: int = 0,
-        renderer: BaseRenderer | None = None,
-    ):
-        self.client_count = client_count
-
-        # To route aborts to the correct engine.
-        self.reqs_in_flight: dict[str, EngineIdentity] = {}
-        # Open streaming-input sessions, whose aborts go to all engines.
-        self.streaming_reqs: set[str] = set()
-
-        # Exact per-engine count of this client's unfinished requests.
-        self.engine_inflight: Counter[EngineIdentity] = Counter()
-
-        super().__init__(
-            vllm_config,
-            executor_class,
-            collect_stats,
-            client_addresses,
-            client_count,
-            client_index,
-            renderer,
-        )
+        super().__init__(vllm_config, executor_class, log_stats)
 
         assert len(self.core_engines) > 1
-        self._prepared_elastic_ep: tuple[int, int] | None = None
 
-        self.eng_start_index = (
-            len(self.core_engines) * self.client_index
-        ) // client_count
+    def _init_core_engines(
+        self,
+        vllm_config: VllmConfig,
+        new_core_engine: Callable[[int, Optional[int]], CoreEngine],
+        core_engines: list[CoreEngine],
+    ) -> None:
 
-    def get_core_engine_for_request(self, request: EngineCoreRequest) -> EngineIdentity:
-        if request.resumable:
-            self.streaming_reqs.add(request.request_id)
-        else:
-            # Also removes a session on its final (end-of-stream) request.
-            self.streaming_reqs.discard(request.request_id)
+        # Launch a core engine for each data parallel rank.
+        dp_size = vllm_config.parallel_config.data_parallel_size
+        for i in range(dp_size):
+            # Multi-node not yet supported so local_dp_rank == dp_rank.
+            core_engines.append(new_core_engine(i, i))
 
-        if (engine := self.reqs_in_flight.get(request.request_id)) is not None:
-            # This is for streaming-input session affinity.
-            return engine
-
-        # Engines are in rank order.
-        if (eng_index := request.data_parallel_rank) is None and (
-            eng_index := get_late_interaction_engine_index(
-                request.pooling_params, len(self.core_engines)
-            )
-        ) is None:
-            current_counts = self.lb_engines
-            # TODO use P2C alg for larger DP sizes
-            num_engines = len(current_counts)
-            min_score: float = sys.maxsize
-            eng_index = 0
-            for i in range(num_engines):
-                # Start from client_index to help with balancing when engines
-                # are empty.
-                idx = (self.eng_start_index + i) % num_engines
-                waiting, running, kv_cache_usage = current_counts[idx]
-                # Estimate engine load as the greater of the coordinator's
-                # latest (waiting + running) snapshot and this client's own
-                # in-flight count (scaled by the number of clients). The
-                # in-flight floor is exact and can't be erased by a snapshot
-                # rebind, so a burst spreads round-robin even when snapshots
-                # race with routing decisions; the snapshot raises the score
-                # when other clients or stale requests load the engine.
-                inflight = self.engine_inflight[self.core_engines[idx]]
-                score: float = max(self.client_count * inflight, waiting + running)
-                if waiting:
-                    # Waiting requests are penalized in proportion to KV cache
-                    # pressure: a queue on a KV-bound engine drains slowly, so
-                    # new requests should strongly prefer other engines. With
-                    # low KV usage the queue is transient (e.g. mid-burst) and
-                    # the penalty stays off, preserving exact round-robin.
-                    # Ramps from 0 at <=50% usage to 3x waiting at 100%.
-                    score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
-                if score < min_score:
-                    min_score = score
-                    eng_index = idx
-            # Increment local waiting count for better balancing between stats
-            # updates from the coordinator (which happen every 100ms).
-            current_counts[eng_index][0] += self.client_count
-            # Rotate the scan start so that ties (equal scores, e.g. right
-            # after a coordinator stats reset when engines look equally loaded)
-            # don't systematically favor the same engine. This removes the
-            # fixed tie-break bias without affecting load-aware decisions when
-            # scores actually differ.
-            self.eng_start_index = (self.eng_start_index + 1) % num_engines
-
-        chosen_engine = self.core_engines[eng_index]
-        # Record which engine is chosen for this request, to handle aborts.
-        self.reqs_in_flight[request.request_id] = chosen_engine
-        self.engine_inflight[chosen_engine] += 1
-        return chosen_engine
+        self.core_engines = core_engines
 
     async def call_utility_async(self, method: str, *args) -> Any:
         # Only the result from the first engine is returned.
-        return (await self.call_utility_all_async(method, *args))[0]
+        return (await asyncio.gather(*[
+            self._call_utility_async(method, *args, engine=engine)
+            for engine in self.core_engines
+        ]))[0]
 
-    async def checkpoint_state_async(self) -> tuple[CheckpointState, str | None]:
-        # Engines move independently: failed if any failed, otherwise a state
-        # all share or the transition in progress. A failure reports the first
-        # failed engine's error.
-        states: dict[CheckpointState, str | None] = {}
-        for state, error in await self.call_utility_all_async("checkpoint_state"):
-            states.setdefault(CheckpointState(state), error)
-        if CheckpointState.FAILED in states:
-            return CheckpointState.FAILED, states[CheckpointState.FAILED]
-        if len(states) == 1:
-            return next(iter(states)), None
-        if CheckpointState.PREPARING in states:
-            return CheckpointState.PREPARING, None
-        return CheckpointState.RESTORING, None
+    async def add_request_async(self, request: EngineCoreRequest) -> None:
+        request.current_wave = self.current_wave
+
+        chosen_engine = self.get_core_engine_for_request()
+        self.reqs_in_flight[request.request_id] = chosen_engine
+        chosen_engine.num_reqs_in_flight += 1
+
+        to_await = self._send_input(EngineCoreRequestType.ADD, request,
+                                    chosen_engine)
+        if not self.engines_running:
+            # Send request to chosen engine and dp start loop
+            # control message to all other engines.
+            self.engines_running = True
+            to_await = asyncio.gather(
+                to_await,  # type: ignore[assignment]
+                *self._start_wave_coros(exclude_index=chosen_engine.index))
+
+        await to_await
+
+        self._ensure_output_queue_task()
+
+    def get_core_engine_for_request(self) -> CoreEngine:
+        return min(self.core_engines, key=lambda e: e.num_reqs_in_flight)
 
     @staticmethod
-    async def process_engine_outputs(
-        self: "DPLBAsyncMPClient", outputs: EngineCoreOutputs
-    ):
-        if outputs.finished_requests and self.reqs_in_flight:
-            for req_id in outputs.finished_requests:
-                if (engine := self.reqs_in_flight.pop(req_id, None)) is not None:
-                    self.engine_inflight[engine] -= 1
+    async def process_engine_outputs(self: "DPAsyncMPClient",
+                                     outputs: EngineCoreOutputs):
+        if self.reqs_in_flight:
+            for req_id in outputs.finished_requests or ():
+                if engine := self.reqs_in_flight.pop(req_id, None):
+                    engine.num_reqs_in_flight -= 1
 
-    @staticmethod
-    async def eep_process_engine_core_notification(
-        self: "DPAsyncMPClient", notification_data: tuple[str, int]
-    ) -> None:
-        assert isinstance(self, DPLBAsyncMPClient)
-        cache = self.eep_scaling_cache
-        notification_type_str, dp_rank = notification_data
-        try:
-            notification_type = EEPNotificationType(notification_type_str)
-        except ValueError as e:
-            raise ValueError(
-                f"Unknown EEP notification type: {notification_type_str}"
-            ) from e
+        if outputs.wave_complete is not None:
+            # Current wave is complete, move to next wave number
+            # and mark engines as paused.
+            if self.current_wave <= outputs.wave_complete:
+                self.current_wave = outputs.wave_complete + 1
+                self.engines_running = False
 
-        if notification_type == EEPNotificationType.RECONFIGURE_FINISHED:
-            from vllm.v1.engine import UtilityResult
+        elif outputs.start_wave is not None and (
+                outputs.start_wave > self.current_wave or
+            (outputs.start_wave == self.current_wave
+             and not self.engines_running)):
+            # Engine received request for a non-current wave so we must ensure
+            # that other engines progress to the next wave.
+            self.current_wave = outputs.start_wave
+            self.engines_running = True
+            await asyncio.gather(*self._start_wave_coros(
+                exclude_index=outputs.engine_index))
 
-            # NOTE(yongji): process a dummy UtilityOutput to resolve the future
-            # awaited in _eep_wait_for_setup_switch_complete(), signaling that
-            # all engine cores have completed reconfiguration.
-            dummy_output = UtilityOutput(
-                call_id=EEP_NOTIFICATION_CALL_ID, result=UtilityResult(None)
-            )
-            _process_utility_output(dummy_output, self.utility_results)
-            return
-        assert cache is not None
-        if notification_type not in cache.pending_notifications:
-            cache.pending_notifications[notification_type] = set()
-        if dp_rank in cache.pending_notifications[notification_type]:
-            raise ValueError(
-                f"Duplicate notification {notification_type} from dp_rank {dp_rank}"
-            )
-        cache.pending_notifications[notification_type].add(dp_rank)
-        if len(cache.pending_notifications[notification_type]) >= abs(
-            cache.num_new_core_engines
-        ):
-            engine_manager = self.resources.engine_manager
-            assert isinstance(engine_manager, CoreEngineActorManager)
-            assert cache.num_new_core_engines < 0
-            old_dp_size = len(cache.existing_core_engines)
-            new_dp_size = old_dp_size + cache.num_new_core_engines
-            engine_manager.scale_down_elastic_ep(old_dp_size, new_dp_size)
-            self.vllm_config.parallel_config.data_parallel_size_local = len(
-                engine_manager.local_engine_actors
-            )
-            self.eep_scaling_cache = None
+    def _start_wave_coros(self, exclude_index: int) -> list[Awaitable[None]]:
+        logger.debug("Sending start DP wave %d.", self.current_wave)
+        return [
+            self._send_input(EngineCoreRequestType.START_DP_WAVE,
+                             self.current_wave, engine)
+            for engine in self.core_engines if engine.index != exclude_index
+        ]
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
-        if not request_ids or self.resources.engine_dead:
+        if not request_ids:
             return
 
-        if (
-            len(request_ids) == 1
-            and (req_id := request_ids[0]) not in self.streaming_reqs
-            and (engine := self.reqs_in_flight.get(req_id))
-        ):
+        if len(request_ids) == 1:
             # Fast-path common case.
-            await self._abort_requests(request_ids, engine)
+            if engine := self.reqs_in_flight.get(request_ids[0]):
+                await self._abort_requests(request_ids, engine)
             return
 
-        by_engine = defaultdict[EngineIdentity, list[str]](list)
+        by_engine: dict[CoreEngine, list[str]] = {}
         for req_id in request_ids:
-            if req_id in self.streaming_reqs:
-                # A chunk in flight when the session finished may have
-                # re-created it on any engine.
-                self.streaming_reqs.discard(req_id)
-                for engine in self.core_engines:
-                    by_engine[engine].append(req_id)
-            elif engine := self.reqs_in_flight.get(req_id):
-                by_engine[engine].append(req_id)
+            if engine := self.reqs_in_flight.get(req_id):
+                by_engine.setdefault(engine, []).append(req_id)
         for engine, req_ids in by_engine.items():
             await self._abort_requests(req_ids, engine)
 
-    async def _abort_requests(
-        self, request_ids: list[str], engine: EngineIdentity
-    ) -> None:
-        await self._send_input(EngineCoreRequestType.ABORT, request_ids, engine)
-
-    async def commit_elastic_ep(self) -> None:
-        """Commit prepared elastic EP scaling."""
-        prepared = self._prepared_elastic_ep
-        if prepared is None:
-            raise RuntimeError("Elastic EP scaling has not been prepared")
-        new_data_parallel_size, num_redundant_experts = prepared
-        cur_data_parallel_size = len(self.core_engines)
-        if new_data_parallel_size > cur_data_parallel_size:
-            await self._commit_scale_up_elastic_ep(new_data_parallel_size)
-        else:
-            await self._commit_scale_down_elastic_ep(new_data_parallel_size)
-        self.vllm_config.parallel_config.eplb_config.num_redundant_experts = (
-            num_redundant_experts
-        )
-        self._prepared_elastic_ep = None
-
-    async def prepare_elastic_ep(self, new_data_parallel_size: int) -> None:
-        """Prepare elastic EP scaling without routing requests to new engines."""
-        if (prepared := self._prepared_elastic_ep) is not None:
-            if prepared[0] == new_data_parallel_size:
-                return
-            raise RuntimeError("Elastic EP scaling is already prepared")
-        cur_data_parallel_size = len(self.core_engines)
-        assert self.vllm_config.parallel_config.data_parallel_backend == "ray", (
-            "Only ray DP backend supports scaling elastic EP"
-        )
-        parallel_config = self.vllm_config.parallel_config
-        if new_data_parallel_size > parallel_config.elastic_ep_max_dp_size:
-            raise ValueError(
-                f"Cannot scale to data_parallel_size {new_data_parallel_size}; "
-                "--elastic-ep-max-dp-size is "
-                f"{parallel_config.elastic_ep_max_dp_size}."
-            )
-        num_experts = self.vllm_config.model_config.get_num_experts()
-        num_physical_experts = (
-            num_experts + parallel_config.eplb_config.num_redundant_experts
-        )
-        num_redundant_experts = (
-            num_physical_experts * new_data_parallel_size // cur_data_parallel_size
-            - num_experts
-        )
-        if num_redundant_experts < 0:
-            # Scaling keeps physical experts per engine fixed, so below this
-            # size the logical experts no longer fit.
-            raise ValueError(
-                f"Cannot scale to data_parallel_size {new_data_parallel_size}, "
-                f"minimum is "
-                f"{-(-num_experts * cur_data_parallel_size // num_physical_experts)}"
-            )
-        if new_data_parallel_size < cur_data_parallel_size:
-            await self._prepare_scale_down_elastic_ep(new_data_parallel_size)
-        else:
-            await self._prepare_scale_up_elastic_ep(
-                new_data_parallel_size, num_redundant_experts
-            )
-        self._prepared_elastic_ep = new_data_parallel_size, num_redundant_experts
-
-    def _eep_wait_for_setup_switch_complete(self) -> asyncio.Future:
-        """Wait for core engines to switch to the new setup.
-
-        In eep_process_engine_core_notification(), a dummy UtilityOutput with
-        EEP_NOTIFICATION_CALL_ID will be set when RECONFIGURE_FINISHED
-        notification is received from engine 0. We create a future with
-        that call_id and wait for it to be resolved.
-        """
-        future = asyncio.get_running_loop().create_future()
-        self.utility_results[EEP_NOTIFICATION_CALL_ID] = future
-        self._ensure_output_queue_task()
-        return future
-
-    def _wait_for_new_engine_ready(self, new_core_engines: list[bytes]) -> None:
-        new_engine_identities = set(new_core_engines)
-        sync_input_socket = zmq.Socket.shadow(self.input_socket)
-        while new_engine_identities:
-            if not sync_input_socket.poll(timeout=VLLM_ENGINE_READY_TIMEOUT_S * 1000):
-                raise TimeoutError(
-                    f"Timed out waiting for new engine core processes to "
-                    f"start. Waited "
-                    f"{VLLM_ENGINE_READY_TIMEOUT_S}s (configured by "
-                    f"VLLM_ENGINE_READY_TIMEOUT_S). To increase the "
-                    f"timeout, set the environment variable: "
-                    f"VLLM_ENGINE_READY_TIMEOUT_S=<seconds>"
-                )
-            identity, payload = sync_input_socket.recv_multipart()
-            new_engine_identities.discard(identity)
-            self._apply_ready_response(payload)
-
-    def _make_reconfig_request(
-        self,
-        new_data_parallel_size: int,
-        rank_type: ReconfigureRankType = ReconfigureRankType.KEEP_CURRENT_RANK,
-    ) -> ReconfigureDistributedRequest:
-        parallel_config = self.vllm_config.parallel_config
-        return ReconfigureDistributedRequest(
-            new_data_parallel_size=new_data_parallel_size,
-            new_data_parallel_rank=rank_type,
-            new_data_parallel_rank_local=ReconfigureRankType.KEEP_CURRENT_RANK,
-            new_data_parallel_master_ip=parallel_config.data_parallel_master_ip,
-            new_data_parallel_master_port=parallel_config.data_parallel_master_port,
-            new_data_parallel_master_port_list=parallel_config._data_parallel_master_port_list,
-            coord_store_port=parallel_config._coord_store_port,
-        )
-
-    async def _prepare_scale_up_elastic_ep(
-        self,
-        new_data_parallel_size: int,
-        num_redundant_experts: int,
-    ) -> None:
-        """Prepare scale up by creating new engine cores and reconfiguring
-        existing ones."""
-        self._setup_elastic_ep_reconfig_bootstrap()
-
-        # Phase 1: Send reconfig messages to existing engines
-        reconfig_futures = []
-        for engine in self.core_engines:
-            reconfig_request = self._make_reconfig_request(new_data_parallel_size)
-            coro = self._call_utility_async(
-                "reinitialize_distributed", reconfig_request, engine=engine
-            )
-            reconfig_futures.append(asyncio.create_task(coro))
-
-        # Phase 2: Create new engines
-        assert isinstance(self.resources.engine_manager, CoreEngineActorManager)
-        start_new_worker_future = asyncio.to_thread(
-            self.resources.engine_manager.scale_up_elastic_ep,
-            self.vllm_config,
-            new_data_parallel_size,
-            num_redundant_experts,
-        )
-
-        # Phase 3: Wait for new engines to be created
-        # and reconfig messages to be received
-        await asyncio.gather(start_new_worker_future, *reconfig_futures)
-        ready_keys = [future.result() for future in reconfig_futures]
-        ready_keys.extend(
-            f"eep_ready/{rank}"
-            for rank in range(len(self.core_engines), new_data_parallel_size)
-        )
-        await asyncio.to_thread(self._coord_store.wait, ready_keys)
-        logger.info("[Elastic EP] Successfully started new engines")
-
-    async def _commit_scale_up_elastic_ep(self, new_data_parallel_size: int) -> None:
-        new_core_engines = [
-            rank.to_bytes(2, "little")
-            for rank in range(len(self.core_engines), new_data_parallel_size)
-        ]
-
-        await self.pause_scheduler_async(
-            mode=self._eep_commit_pause_mode(), clear_cache=False
-        )
-        wait_future = self._eep_wait_for_setup_switch_complete()
-        finish_futures = [
-            asyncio.create_task(
-                self._call_utility_async("commit_prepared_elastic_ep", engine=engine)
-            )
-            for engine in self.core_engines
-        ]
-        try:
-            await asyncio.gather(*finish_futures)
-            await wait_future
-            self._wait_for_new_engine_ready(new_core_engines)
-        except Exception:
-            wait_future.cancel()
-            raise
-
-        self.core_engines.extend(new_core_engines)
-        # Update the parallel config
-        parallel_config = self.vllm_config.parallel_config
-        parallel_config.data_parallel_size = new_data_parallel_size
-        if isinstance(self.resources.engine_manager, CoreEngineActorManager):
-            parallel_config.data_parallel_size_local = len(
-                self.resources.engine_manager.local_engine_actors
-            )
-        # Notify coordinator about scale up through existing
-        # stats_update_task connection
-        self._ensure_stats_update_task()
-        scale_up_marker = msgspec.msgpack.encode(
-            ("SCALE_ELASTIC_EP", new_data_parallel_size)
-        )
-        await self.scale_send_socket.send(scale_up_marker)
-
-        logger.info(
-            "[Elastic EP] Scale up completed, new data parallel size: %s",
-            new_data_parallel_size,
-        )
-        await self.resume_scheduler_async()
-
-    async def _prepare_scale_down_elastic_ep(self, new_data_parallel_size: int) -> None:
-        self._setup_elastic_ep_reconfig_bootstrap()
-
-        reconfig_futures = []
-        for engine in self.core_engines[:new_data_parallel_size]:
-            reconfig_request = self._make_reconfig_request(new_data_parallel_size)
-            coro = self._call_utility_async(
-                "reinitialize_distributed", reconfig_request, engine=engine
-            )
-            reconfig_futures.append(asyncio.create_task(coro))
-
-        ready_keys = await asyncio.gather(*reconfig_futures)
-        await asyncio.to_thread(self._coord_store.wait, ready_keys)
-
-    async def _commit_scale_down_elastic_ep(self, new_data_parallel_size: int) -> None:
-        """Scale down the data parallel size by shutting down and
-        reconfiguring existing engine cores."""
-        cur_data_parallel_size = len(self.core_engines)
-
-        self.eep_scaling_cache = ElasticScalingCache(
-            existing_core_engines=self.core_engines.copy(),
-            num_new_core_engines=new_data_parallel_size - cur_data_parallel_size,
-            pending_notifications=dict(),
-        )
-
-        old_core_engines = self.core_engines
-        # NOTE(yongji): Immediately stop sending requests to the removing engines.
-        self.core_engines = old_core_engines[:new_data_parallel_size]
-        self.lb_engines = self.lb_engines[:new_data_parallel_size]
-        # Pending coordinator snapshots must use the surviving ranks too.
-        self.engine_ranks_managed = self.engine_ranks_managed[:new_data_parallel_size]
-        for rank in range(new_data_parallel_size, cur_data_parallel_size):
-            self._kv_event_sources.pop(rank, None)
-        removed_dp_size = cur_data_parallel_size - new_data_parallel_size
-        eep_mode = self._eep_commit_pause_mode()
-        pause_modes = [eep_mode] * new_data_parallel_size + ["abort"] * removed_dp_size
-        pause_futures = [
-            self._call_utility_async("pause_scheduler", mode, False, engine=engine)
-            for mode, engine in zip(pause_modes, old_core_engines)
-        ]
-        await asyncio.gather(*pause_futures)
-        assert isinstance(self.resources.engine_manager, CoreEngineActorManager)
-        self.resources.engine_manager.remove_run_refs_for_scale_down(removed_dp_size)
-        wait_future = self._eep_wait_for_setup_switch_complete()
-        reconfig_futures = []
-        for cur_dp_rank, engine in enumerate(old_core_engines):
-            if cur_dp_rank < new_data_parallel_size:
-                coro = self._call_utility_async(
-                    "commit_prepared_elastic_ep", engine=engine
-                )
-            else:
-                reconfig_request = self._make_reconfig_request(
-                    new_data_parallel_size,
-                    ReconfigureRankType.SHUTDOWN_CURRENT_RANK,
-                )
-                coro = self._call_utility_async(
-                    "reinitialize_distributed", reconfig_request, engine=engine
-                )
-            reconfig_futures.append(asyncio.create_task(coro))
-
-        try:
-            await asyncio.gather(*reconfig_futures)
-
-            self.vllm_config.parallel_config.data_parallel_size = new_data_parallel_size
-            self._ensure_stats_update_task()
-            scale_down_marker = msgspec.msgpack.encode(
-                ("SCALE_ELASTIC_EP", new_data_parallel_size)
-            )
-            await self.scale_send_socket.send(scale_down_marker)
-            await wait_future
-            await self.resume_scheduler_async()
-        except Exception:
-            wait_future.cancel()
-            raise
-
-        logger.info(
-            "[Elastic EP] Scale down completed, new data parallel size: %s",
-            new_data_parallel_size,
-        )
+    async def _abort_requests(self, request_ids: list[str],
+                              engine: CoreEngine) -> None:
+        if not self.resources.engine_dead:
+            await self._send_input(EngineCoreRequestType.ABORT, request_ids,
+                                   engine)

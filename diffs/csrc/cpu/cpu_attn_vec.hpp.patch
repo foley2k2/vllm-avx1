@@ -1,0 +1,23 @@
+diff --git a/csrc/cpu/cpu_attn_vec.hpp b/csrc/cpu/cpu_attn_vec.hpp
+index 655946bc2c..b3b561bfff 100644
+--- a/csrc/cpu/cpu_attn_vec.hpp
++++ b/csrc/cpu/cpu_attn_vec.hpp
+@@ -15,6 +15,7 @@ namespace {
+ template <typename kv_cache_t>
+ FORCE_INLINE std::pair<vec_op::FP32Vec16, vec_op::FP32Vec16> load_b_pair_vec(
+     const kv_cache_t* ptr) {
++#ifndef VLLM_FORCE_SCALAR
+   if constexpr (std::is_same_v<kv_cache_t, c10::Float8_e4m3fn>) {
+     // BF16 container, but values are in the FP16 exponent range (bias 15 not
+     // 127).
+@@ -25,7 +26,9 @@ FORCE_INLINE std::pair<vec_op::FP32Vec16, vec_op::FP32Vec16> load_b_pair_vec(
+     vec_op::BF16Vec32 bf16_b_reg(reinterpret_cast<const uint8_t*>(ptr),
+                                  vec_op::fp8_e5m2_tag{});
+     return {vec_op::FP32Vec16(bf16_b_reg, 0), vec_op::FP32Vec16(bf16_b_reg, 1)};
+-  } else {
++  } else
++#endif
++  {
+     using load_vec_t = typename VecTypeTrait<kv_cache_t>::vec_t;
+     return std::make_pair(vec_op::FP32Vec16(load_vec_t(ptr)),
+                           vec_op::FP32Vec16(load_vec_t(ptr + 16)));

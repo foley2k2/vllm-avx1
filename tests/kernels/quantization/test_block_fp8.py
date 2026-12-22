@@ -1,80 +1,116 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 # Adapted from https://github.com/sgl-project/sglang/pull/2575
 import itertools
-import types
 
 import pytest
 import torch
 
-import vllm._custom_ops as ops
-from tests.kernels.quant_utils import (
-    native_per_token_group_quant_fp8,
-    native_w8a8_block_matmul,
-)
-from tests.kernels.utils import fp8_ulp_distance
-from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
-from vllm.config import VllmConfig
-from vllm.model_executor.kernels.linear import (
-    CutlassFp8BlockLinearKernel,
-    Fp8LinearLayerConfig,
-)
-from vllm.model_executor.kernels.linear.fp8.b12x import (
-    B12xFp8BlockLinearKernel,
-    _run_b12x_fp8_block_scaled_mm,
-)
-from vllm.model_executor.kernels.linear.fp8.cutlass import cutlass_scaled_mm
-from vllm.model_executor.kernels.linear.fp8.flashinfer import (
-    FlashInferTrtllmFp8BlockLinearKernel,
-    _flashinfer_fp8_blockscale_gemm_impl,
-)
+from tests.kernels.quant_utils import native_w8a8_block_matmul
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.fused_moe import fused_moe
+from vllm.model_executor.layers.fused_moe.deep_gemm_moe import (
+    deep_gemm_moe_fp8)
+from vllm.model_executor.layers.fused_moe.fused_moe import fused_topk
+from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+    moe_align_block_size)
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-    per_token_group_quant_fp8,
-    w8a8_triton_block_scaled_mm,
-)
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    kFp8Dynamic128Sym,
-    kFp8Static128BlockSym,
-)
+    per_token_group_quant_fp8, w8a8_block_fp8_matmul)
 from vllm.platforms import current_platform
-from vllm.utils.deep_gemm import (
-    fp8_gemm_nt,
-    get_tma_aligned_size,
-    is_deep_gemm_e8m0_used,
-    per_block_cast_to_fp8,
-    should_use_deepgemm_for_fp8_linear,
-)
-from vllm.utils.flashinfer import (
-    flashinfer_fp8_blockscale_gemm,
-    has_flashinfer_fp8_blockscale_gemm,
-)
-from vllm.utils.import_utils import has_deep_gemm
-from vllm.utils.torch_utils import set_random_seed
 
-capability = current_platform.get_device_capability()
-if capability is None or capability < (9, 0):
-    pytest.skip("FP8 Triton requires CUDA 9.0 or higher", allow_module_level=True)
+dg_available = False
+try:
+    import deep_gemm
+    dg_available = True
+except ImportError:
+    pass
 
-vllm_config = VllmConfig()
+if current_platform.get_device_capability() < (9, 0):
+    pytest.skip("FP8 Triton requires CUDA 9.0 or higher",
+                allow_module_level=True)
 
 # Test configurations
 DTYPES = [torch.bfloat16]  # [torch.half, torch.bfloat16, torch.float32]
-# Quantization test configs
-NUM_TOKENS = [7, 2050]
+NUM_TOKENS = [7, 83, 2048]
 D = [512, 4096, 5120, 13824]
-GROUP_SIZE = [64, 128, 512]
-COLUMN_MAJOR_SCALES = [True, False]
-TMA_ALIGNED_SCALES = [True, False]
-# Matmul test configs
-M = [1, 7, 8, 83, 4096]
-N = [128, 512, 576, 7168, 13824]
-K = [256, 3884, 4096, 13824, 16384]
+GROUP_SIZE = [64, 128, 256, 512]
+M = [1, 7, 8, 83, 84, 512, 2048, 4096]
+N = [128, 512, 1024, 4096, 7168, 7748, 13824]
+K = [256, 4096, 5120, 3884, 13824, 16384]
 # Deepseek-V3's intermediate size 18432, so N is 18432*2/8=4608 at TP8
 # and its hidden size is 7168.
+M_moe = [1, 2, 7, 83, 128, 512, 2048]
+M_moe_dg = [128, 192, 512, 1335, 2048]
+N_moe = [128, 256, 1024, 4608]  # [13824]
+K_moe = [256, 512, 7168]  # [13824]
 BLOCK_SIZE = [[128, 128]]
+E = [2, 8, 16, 24]  # [128, 256]
+TOP_KS = [1, 2, 6]
 OUT_DTYPES = [torch.bfloat16]  # [torch.float32, torch.half, torch.bfloat16]
 SEEDS = [0]
+
+
+def native_per_token_group_quant_fp8(x,
+                                     group_size,
+                                     eps=1e-10,
+                                     dtype=torch.float8_e4m3fn):
+    """Function to perform per-token-group quantization on an input tensor
+    `x` using native torch."""
+    assert x.shape[-1] % group_size == 0, ("the last dimension of `x` cannot "
+                                           "be divisible by `group_size`")
+    assert x.is_contiguous(), "`x` is not contiguous"
+
+    finfo = torch.finfo(dtype)
+    fp8_min = finfo.min
+    fp8_max = finfo.max
+
+    x_ = x.reshape(x.numel() // group_size, group_size)
+    amax = x_.abs().max(dim=-1,
+                        keepdim=True)[0].clamp(min=eps).to(torch.float32)
+    x_s = amax / fp8_max
+    x_q = (x_ / x_s).clamp(min=fp8_min, max=fp8_max).to(dtype)
+    x_q = x_q.reshape(x.shape)
+    x_s = x_s.reshape(x.shape[:-1] + (x.shape[-1] // group_size, ))
+
+    return x_q, x_s
+
+
+def torch_w8a8_block_fp8_moe(a, w1, w2, w1_s, w2_s, score, topk, block_shape):
+    """Fused moe with block-wise quantization using native torch."""
+    B, D = a.shape
+    a = a.view(B, -1, D).repeat(1, topk, 1).reshape(-1, D)
+    out = torch.zeros(B * topk, w2.shape[1], dtype=a.dtype, device=a.device)
+    score = torch.softmax(score, dim=-1, dtype=torch.float32)
+    topk_weight, topk_ids = torch.topk(score, topk)
+    topk_weight = topk_weight.view(-1)
+    topk_ids = topk_ids.view(-1)
+
+    _, block_k = block_shape[0], block_shape[1]
+    a_q, a_s = native_per_token_group_quant_fp8(a, block_k)
+    a_q = a_q.to(torch.float32)
+    for i in range(w1.shape[0]):
+        mask = topk_ids == i
+        if mask.sum():
+            inter_out = native_w8a8_block_matmul(a_q[mask],
+                                                 w1[i],
+                                                 a_s[mask],
+                                                 w1_s[i],
+                                                 block_shape,
+                                                 output_dtype=a.dtype)
+            act_out = SiluAndMul().forward_native(inter_out)
+            act_out_q, act_out_s = native_per_token_group_quant_fp8(
+                act_out, block_k)
+            act_out = act_out.to(torch.float32)
+            out[mask] = native_w8a8_block_matmul(act_out_q,
+                                                 w2[i],
+                                                 act_out_s,
+                                                 w2_s[i],
+                                                 block_shape,
+                                                 output_dtype=a.dtype)
+    return (out.view(B, -1, w2.shape[1]) *
+            topk_weight.view(B, -1, 1).to(out.dtype)).sum(dim=1)
+
 
 # Skip all tests if CUDA is not available
 pytest.importorskip("torch.cuda")
@@ -86,74 +122,37 @@ def setup_cuda():
 
 
 @pytest.mark.parametrize(
-    "num_tokens,d,dtype,group_size,column_major_scales,tma_aligned_scales,seed",
-    itertools.product(
-        NUM_TOKENS,
-        D,
-        DTYPES,
-        GROUP_SIZE,
-        COLUMN_MAJOR_SCALES,
-        TMA_ALIGNED_SCALES,
-        SEEDS,
-    ),
-)
+    "num_tokens,d,dtype,group_size,seed",
+    itertools.product(NUM_TOKENS, D, DTYPES, GROUP_SIZE, SEEDS))
 @torch.inference_mode()
-def test_per_token_group_quant_fp8(
-    num_tokens, d, dtype, group_size, column_major_scales, tma_aligned_scales, seed
-):
+def test_per_token_group_quant_fp8(num_tokens, d, dtype, group_size, seed):
     torch.manual_seed(seed)
     x = torch.rand(num_tokens, d, dtype=dtype)
 
     ref_out, ref_scale = native_per_token_group_quant_fp8(x, group_size)
-    out, scale = per_token_group_quant_fp8(
-        x,
-        group_size,
-        column_major_scales=column_major_scales,
-        tma_aligned_scales=tma_aligned_scales,
-    )
+    out, scale = per_token_group_quant_fp8(x, group_size)
 
-    if current_platform.is_rocm():
-        # On gfx950 the Triton and PyTorch FP8 kernels can round in opposite
-        # directions when an element lands at the midpoint between two adjacent
-        # e4m3fn values (1-ULP tie-breaking). Verify: (1) no element is more
-        # than 1 FP8 ULP away, and (2) fewer than 0.05% of elements have any
-        # mismatch. Observed worst case across all parameter combos: 0.049%,
-        # max ULP = 1.
-        ulp = fp8_ulp_distance(out, ref_out)
-        assert (ulp <= 1).all(), (
-            f"FP8 mismatch > 1 ULP: {int((ulp > 1).sum())} elements"
-        )
-        assert float((ulp > 0).float().mean()) < 5e-4, (
-            f"Too many 1-ULP mismatches: {int((ulp > 0).sum())}/{ulp.numel()}"
-        )
-    else:
-        assert torch.allclose(
-            out.to(torch.float32), ref_out.to(torch.float32), rtol=0.15
-        )
+    assert torch.allclose(out.to(torch.float32),
+                          ref_out.to(torch.float32),
+                          rtol=0.15)
     assert torch.allclose(scale, ref_scale)
-
-    if column_major_scales:
-        assert scale.stride()[-2] == 1
-        if tma_aligned_scales:
-            assert scale.stride()[-1] == get_tma_aligned_size(num_tokens, 4)
 
 
 @pytest.mark.parametrize(
     "M,N,K,block_size,out_dtype,seed",
-    itertools.product(M, N, K, BLOCK_SIZE, OUT_DTYPES, SEEDS),
-)
+    itertools.product(M, N, K, BLOCK_SIZE, OUT_DTYPES, SEEDS))
 @torch.inference_mode()
 def test_w8a8_block_fp8_matmul(M, N, K, block_size, out_dtype, seed):
     torch.manual_seed(seed)
     factor_for_scale = 1e-2
-    fp8_info = torch.finfo(current_platform.fp8_dtype())
+    fp8_info = torch.finfo(torch.float8_e4m3fn)
     fp8_max, fp8_min = fp8_info.max, fp8_info.min
 
     A_fp32 = (torch.rand(M, K, dtype=torch.float32) - 0.5) * 2 * fp8_max
-    A_fp8 = A_fp32.clamp(min=fp8_min, max=fp8_max).to(current_platform.fp8_dtype())
+    A_fp8 = A_fp32.clamp(min=fp8_min, max=fp8_max).to(torch.float8_e4m3fn)
 
     B_fp32 = (torch.rand(N, K, dtype=torch.float32) - 0.5) * 2 * fp8_max
-    B_fp8 = B_fp32.clamp(min=fp8_min, max=fp8_max).to(current_platform.fp8_dtype())
+    B_fp8 = B_fp32.clamp(min=fp8_min, max=fp8_max).to(torch.float8_e4m3fn)
 
     block_n, block_k = block_size[0], block_size[1]
     n_tiles = (N + block_n - 1) // block_n
@@ -162,198 +161,109 @@ def test_w8a8_block_fp8_matmul(M, N, K, block_size, out_dtype, seed):
     As = torch.rand(M, k_tiles, dtype=torch.float32) * factor_for_scale
     Bs = torch.rand(n_tiles, k_tiles, dtype=torch.float32) * factor_for_scale
 
-    ref_out = native_w8a8_block_matmul(A_fp8, B_fp8, As, Bs, block_size, out_dtype)
-    out = w8a8_triton_block_scaled_mm(A_fp8, B_fp8, As, Bs, block_size, out_dtype)
+    ref_out = native_w8a8_block_matmul(A_fp8, B_fp8, As, Bs, block_size,
+                                       out_dtype)
+    out = w8a8_block_fp8_matmul(A_fp8, B_fp8, As, Bs, block_size, out_dtype)
 
-    rel_diff = torch.mean(
-        torch.abs(out.to(torch.float32) - ref_out.to(torch.float32))
-    ) / torch.mean(torch.abs(ref_out.to(torch.float32)))
+    rel_diff = (torch.mean(
+        torch.abs(out.to(torch.float32) - ref_out.to(torch.float32))) /
+                torch.mean(torch.abs(ref_out.to(torch.float32))))
     assert rel_diff < 0.001
 
 
 @pytest.mark.parametrize(
-    "M,N,K",
-    [
-        (2**31 // 34816 + 128, 34816, 256),  # M * N passes 2**31: C offsets
-        (2**31 // 17408 + 128, 256, 17408),  # M * K passes 2**31: A offsets
-        (64, 2**31 // 256 + 128, 256),  # N * K passes 2**31: B offsets
-    ],
-    ids=["C", "A", "B"],
-)
+    "M,N,K,E,topk,block_size,dtype,seed",
+    itertools.product(M_moe, N_moe, K_moe, E, TOP_KS, BLOCK_SIZE, DTYPES,
+                      SEEDS))
 @torch.inference_mode()
-def test_w8a8_block_fp8_matmul_rows_past_int32_offsets(M, N, K):
-    """Rows of A, B or C whose element offset does not fit in int32."""
-    # The checked block (the last 64 rows of A and C, the last 128 rows of B)
-    # lies past the int32 bound in the tensor this case makes large.
-    assert max((M - 64) * K, (N - 128) * K, (M - 64) * N) >= 2**31
-    if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx1250
+def test_w8a8_block_fp8_fused_moe(M, N, K, E, topk, block_size, dtype, seed):
+    if topk > E:
+        pytest.skip(f"Skipping test; topk={topk} > E={E}")
 
-        if on_gfx1250():
-            pytest.skip("gfx1250 takes the torch fallback, not this kernel")
-    need = M * K + N * K + 2 * M * N + 4 * M * (K // 128) + 2**30
-    free, _ = torch.accelerator.get_memory_info()
-    if free < need:
-        pytest.skip(f"needs {need / 2**30:.1f} GiB of free device memory")
-    block_size = [128, 128]
-    fp8_dtype = current_platform.fp8_dtype()
+    torch.manual_seed(seed)
+    factor_for_scale = 1e-2
+    fp8_info = torch.finfo(torch.float8_e4m3fn)
+    fp8_max, fp8_min = fp8_info.max, fp8_info.min
 
-    torch.manual_seed(0)
-    # Only the checked block needs random data; this keeps the peak memory near
-    # the size of A, B and C themselves.
-    A_fp8 = torch.zeros(M, K, dtype=fp8_dtype)
-    A_fp8[-64:] = torch.randn(64, K, dtype=torch.bfloat16).to(fp8_dtype)
-    B_fp8 = torch.zeros(N, K, dtype=fp8_dtype)
-    B_fp8[-128:] = torch.randn(128, K, dtype=torch.bfloat16).to(fp8_dtype)
-    As = torch.rand(M, K // 128, dtype=torch.float32) * 1e-2
-    Bs = torch.rand(N // 128, K // 128, dtype=torch.float32) * 1e-2
+    a = torch.randn((M, K), dtype=dtype) / 10
 
-    out = w8a8_triton_block_scaled_mm(A_fp8, B_fp8, As, Bs, block_size, torch.bfloat16)
-    # The reference sees only the checked block, so its own offsets stay small.
-    ref = native_w8a8_block_matmul(
-        A_fp8[-64:], B_fp8[-128:], As[-64:], Bs[-1:], block_size, torch.bfloat16
-    )
+    w1_bf16 = (torch.rand(
+        (E, 2 * N, K), dtype=torch.bfloat16) - 0.5) * 2 * fp8_max
+    w1 = w1_bf16.clamp(min=fp8_min, max=fp8_max).to(torch.float8_e4m3fn)
+    del w1_bf16
 
-    rel_diff = torch.mean(
-        torch.abs(out[-64:, -128:].to(torch.float32) - ref.to(torch.float32))
-    ) / torch.mean(torch.abs(ref.to(torch.float32)))
-    assert rel_diff < 0.001
+    w2_bf16 = (torch.rand((E, K, N), dtype=torch.bfloat16) - 0.5) * 2 * fp8_max
+    w2 = w2_bf16.clamp(min=fp8_min, max=fp8_max).to(torch.float8_e4m3fn)
+    del w2_bf16
 
+    block_n, block_k = block_size[0], block_size[1]
+    n_tiles_w1 = (2 * N + block_n - 1) // block_n
+    n_tiles_w2 = (K + block_n - 1) // block_n
+    k_tiles_w1 = (K + block_k - 1) // block_k
+    k_tiles_w2 = (N + block_k - 1) // block_k
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="CUTLASS only supported on CUDA platform."
-)
-@pytest.mark.parametrize(
-    # 65/66/67 cover all M%4 residue classes above the SM100 swapAB
-    # threshold (m <= 64); 1026 crosses multiple 128-row SF atoms.
-    "M",
-    [32, 65, 66, 67, 1026],
-)
-@torch.inference_mode()
-def test_w8a8_block_fp8_cutlass_matmul(M):
-    # Test simple case where weight.shape % 128 != 0,
-    # like in DSV3 kv_a_proj_with_mqa
-    N = 576
-    K = 7168
-    block_size = [128, 128]
-    out_dtype = torch.bfloat16
-    seed = 0
+    w1_s = torch.rand(
+        (E, n_tiles_w1, k_tiles_w1), dtype=torch.float32) * factor_for_scale
+    w2_s = torch.rand(
+        (E, n_tiles_w2, k_tiles_w2), dtype=torch.float32) * factor_for_scale
 
-    if current_platform.is_device_capability_family(120):
-        # The SM12x blockwise mainloop needs N % 128 == 0 and K % 128 == 0,
-        # so the kernel selector must not route this shape to CUTLASS.
-        config = Fp8LinearLayerConfig(
-            weight_quant_key=kFp8Static128BlockSym,
-            activation_quant_key=kFp8Dynamic128Sym,
-            weight_shape=(N, K),
-            input_dtype=out_dtype,
-            out_dtype=out_dtype,
+    score = torch.randn((M, E), dtype=dtype)
+
+    # Set the context to avoid lots of warning spam.
+    vllm_config = VllmConfig()
+    with set_current_vllm_config(vllm_config):
+        out = fused_moe(
+            a,
+            w1,
+            w2,
+            score,
+            topk,
+            renormalize=False,
+            use_fp8_w8a8=True,
+            w1_scale=w1_s,
+            w2_scale=w2_s,
+            block_shape=block_size,
         )
-        can_impl, _ = CutlassFp8BlockLinearKernel.can_implement(config)
-        assert not can_impl
-        pytest.skip("SM12x CUTLASS block FP8 needs N and K divisible by 128.")
+        ref_out = torch_w8a8_block_fp8_moe(a, w1, w2, w1_s, w2_s, score, topk,
+                                           block_size)
 
-    torch.manual_seed(seed)
-    factor_for_scale = 1e-2
-    fp8_info = torch.finfo(torch.float8_e4m3fn)
-    fp8_max, fp8_min = fp8_info.max, fp8_info.min
+    #print(f"{out.sum()=}")
+    #print(f"{ref_out.sum()=}")
 
-    A_fp32 = (torch.rand(M, K, dtype=torch.float32) - 0.5) * 2 * fp8_max
-
-    B_fp32 = (torch.rand(N, K, dtype=torch.float32) - 0.5) * 2 * fp8_max
-    B_fp8 = B_fp32.clamp(min=fp8_min, max=fp8_max).to(torch.float8_e4m3fn)
-
-    block_n, block_k = block_size[0], block_size[1]
-    n_tiles = (N + block_n - 1) // block_n
-    k_tiles = (K + block_k - 1) // block_k
-
-    Bs = torch.rand(n_tiles, k_tiles, dtype=torch.float32) * factor_for_scale
-
-    A_fp8, As = per_token_group_quant_fp8(
-        A_fp32, block_size[1], column_major_scales=False
-    )
-    # CUTLASS uses column-major format for scales
-    A_fp8_cutlass, As_cutlass = per_token_group_quant_fp8(
-        A_fp32, block_size[1], column_major_scales=True
-    )
-
-    ref_out = native_w8a8_block_matmul(A_fp8, B_fp8, As, Bs, block_size, out_dtype)
-    out = cutlass_scaled_mm(A_fp8_cutlass, B_fp8, As_cutlass, Bs, block_size, out_dtype)
-
-    rel_diff = torch.mean(
-        torch.abs(out.to(torch.float32) - ref_out.to(torch.float32))
-    ) / torch.mean(torch.abs(ref_out.to(torch.float32)))
-    assert rel_diff < 0.001
+    rel_diff = (torch.mean(
+        torch.abs(out.to(torch.float32) - ref_out.to(torch.float32))) /
+                torch.mean(torch.abs(ref_out.to(torch.float32))))
+    assert rel_diff < 0.03
 
 
-@pytest.mark.skipif(
-    not (current_platform.is_cuda() and current_platform.has_device_capability(90)),
-    reason="torch._scaled_mm DeepSeek-style block scaling only supports SM90.",
-)
-def test_w8a8_block_fp8_torch_scaled_mm_matmul():
-    # BlockWiseTorchFp8LinearKernel: 1x128 activation + 128x128 weight
-    # block scaling routed through torch._scaled_mm. M=83 is not a multiple of
-    # 4 so this also exercises the M-padding path.
-    from vllm.model_executor.kernels.linear.fp8.pytorch import (
-        BlockWiseTorchFp8LinearKernel,
-    )
-
-    M = 83
-    N = 576
-    K = 7168
-    block_size = [128, 128]
-    out_dtype = torch.bfloat16
-    seed = 0
-
-    torch.manual_seed(seed)
-    factor_for_scale = 1e-2
-    fp8_info = torch.finfo(torch.float8_e4m3fn)
-    fp8_max, fp8_min = fp8_info.max, fp8_info.min
-
-    A_fp32 = (torch.rand(M, K, dtype=torch.float32) - 0.5) * 2 * fp8_max
-    B_fp32 = (torch.rand(N, K, dtype=torch.float32) - 0.5) * 2 * fp8_max
-    B_fp8 = B_fp32.clamp(min=fp8_min, max=fp8_max).to(torch.float8_e4m3fn)
-
-    block_n, block_k = block_size[0], block_size[1]
-    n_tiles = (N + block_n - 1) // block_n
-    k_tiles = (K + block_k - 1) // block_k
-    Bs = torch.rand(n_tiles, k_tiles, dtype=torch.float32) * factor_for_scale
-
-    # Reference uses row-major activation scales.
-    A_fp8, As = per_token_group_quant_fp8(
-        A_fp32, block_size[1], column_major_scales=False
-    )
-    ref_out = native_w8a8_block_matmul(A_fp8, B_fp8, As, Bs, block_size, out_dtype)
-
-    # The kernel expects column-major activation scales on CUDA.
-    A_fp8_cuda, As_cuda = per_token_group_quant_fp8(
-        A_fp32, block_size[1], column_major_scales=True
-    )
-
-    stub = BlockWiseTorchFp8LinearKernel.__new__(BlockWiseTorchFp8LinearKernel)
-    stub.config = types.SimpleNamespace(out_dtype=out_dtype)
-    out = stub.apply_block_scaled_mm(
-        A_fp8_cuda.cuda(), B_fp8.cuda(), As_cuda.cuda(), Bs.cuda()
-    )
-
-    ref_out = ref_out.cuda()
-    rel_diff = torch.mean(
-        torch.abs(out.to(torch.float32) - ref_out.to(torch.float32))
-    ) / torch.mean(torch.abs(ref_out.to(torch.float32)))
-    assert rel_diff < 0.001
+def per_block_cast_to_fp8(
+        x: torch.Tensor,
+        block_size_n: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
+    assert x.dim() == 2
+    m, n = x.shape
+    x_padded = torch.zeros(
+        (deep_gemm.ceil_div(m, 128) * 128,
+         deep_gemm.ceil_div(n, block_size_n) * block_size_n),
+        dtype=x.dtype,
+        device=x.device)
+    x_padded[:m, :n] = x
+    x_view = x_padded.view(-1, 128, x_padded.size(1) // 128, block_size_n)
+    x_amax = x_view.abs().float().amax(dim=(1, 3), keepdim=True).clamp(1e-4)
+    x_scaled = (x_view * (448.0 / x_amax)).to(torch.float8_e4m3fn)
+    x_scaled_sub = x_scaled.view_as(x_padded)[:m, :n].contiguous()
+    scales = (x_amax / 448.0).view(x_view.size(0), x_view.size(2))
+    return x_scaled_sub, scales
 
 
-@pytest.mark.skipif(
-    current_platform.is_fp8_fnuz(),
-    reason="This platform supports e4m3fnuz, not e4m3fn.",
-)
 @pytest.mark.parametrize(
     "M,N,K,block_size,out_dtype,seed",
-    itertools.product(M, N, K, BLOCK_SIZE, OUT_DTYPES, SEEDS),
-)
-@pytest.mark.skipif(not has_deep_gemm(), reason="DeepGemm kernels not available.")
+    itertools.product(M, N, K, BLOCK_SIZE, OUT_DTYPES, SEEDS))
 @torch.inference_mode()
 def test_w8a8_block_fp8_deep_gemm_matmul(M, N, K, block_size, out_dtype, seed):
+    # only aligned sizes
+    if M % 4 != 0 or K % 128 != 0 or N % 64 != 0:
+        pytest.skip(f"Skipping test; invalid size {M}, {N}, {K}")
+
     torch.manual_seed(seed)
     fp8_info = torch.finfo(torch.float8_e4m3fn)
     fp8_max = fp8_info.max
@@ -361,307 +271,179 @@ def test_w8a8_block_fp8_deep_gemm_matmul(M, N, K, block_size, out_dtype, seed):
     A_fp32 = (torch.rand(M, K, dtype=torch.float32) - 0.5) * 2 * fp8_max
     B_fp32 = (torch.rand(N, K, dtype=torch.float32) - 0.5) * 2 * fp8_max
 
-    # only aligned sizes are supported by deepgemm
-    if not should_use_deepgemm_for_fp8_linear(
-        output_dtype=out_dtype, weight_shape=B_fp32.shape, supports_deep_gemm=True
-    ):
-        pytest.skip(f"Skipping test; invalid size {M}, {N}, {K}")
+    _, block_k = block_size[0], block_size[1]
 
-    A_fp8, As_fp8 = per_token_group_quant_fp8(
-        A_fp32, block_size[1], column_major_scales=True, tma_aligned_scales=True
-    )
-    B_fp8, Bs_fp8 = per_block_cast_to_fp8(
-        B_fp32,
-        block_size=block_size,
-        use_ue8m0=is_deep_gemm_e8m0_used(),
-    )
+    A_fp8, As_fp8 = per_token_group_quant_fp8(A_fp32, block_k)
+    B_fp8, Bs_fp8 = per_block_cast_to_fp8(B_fp32)
 
     As = As_fp8.to(torch.float32)
     Bs = Bs_fp8.to(torch.float32)
 
-    ref_out = native_w8a8_block_matmul(A_fp8, B_fp8, As, Bs, block_size, out_dtype)
+    ref_out = native_w8a8_block_matmul(A_fp8, B_fp8, As, Bs, block_size,
+                                       out_dtype)
 
-    out = torch.zeros((M, N), device="cuda", dtype=out_dtype)
+    # Transpose earlier so that the testing will not trigger transposing kernels
+    As_fp8 = deep_gemm.get_col_major_tma_aligned_tensor(As_fp8)
 
-    assert As_fp8.shape == (M, (K + 127) // 128), (
-        f"{As_fp8.shape} != {(M, (K + 127) // 128)}"
-    )
+    out = torch.zeros((M, N), device='cuda', dtype=out_dtype)
 
-    fp8_gemm_nt((A_fp8, As_fp8), (B_fp8, Bs_fp8), out)
+    assert As_fp8.shape == (M, (K + 127) //
+                            128), f"{As_fp8.shape} != {(M, (K + 127) // 128)}"
 
-    rel_diff = torch.mean(
-        torch.abs(out.to(torch.float32) - ref_out.to(torch.float32))
-    ) / torch.mean(torch.abs(ref_out.to(torch.float32)))
+    deep_gemm.gemm_fp8_fp8_bf16_nt((A_fp8, As_fp8), (B_fp8, Bs_fp8), out)
+
+    rel_diff = (torch.mean(
+        torch.abs(out.to(torch.float32) - ref_out.to(torch.float32))) /
+                torch.mean(torch.abs(ref_out.to(torch.float32))))
     assert rel_diff < 0.001
 
 
-@pytest.mark.skipif(
-    current_platform.is_fp8_fnuz(),
-    reason="This platform supports e4m3fnuz, not e4m3fn.",
-)
+def fp8_perm(m, idx):
+    if torch.is_floating_point(m) and torch.finfo(m.dtype).bits == 8:
+        return m.view(dtype=torch.uint8)[idx, ...].view(dtype=m.dtype)
+    else:
+        return m[idx, ...]
+
+
+def _moe_permute(a, a_s, topk_ids, num_groups, topk, block_m):
+    M, K = a.shape
+
+    sorted_token_ids, m_indices, num_pad = moe_align_block_size(
+        topk_ids, block_m, num_groups, None, pad_sorted_ids=True)
+
+    num_tokens = topk * M
+
+    sorted_token_ids = sorted_token_ids.clamp(max=num_tokens - 1)
+    m_indices = torch.repeat_interleave(m_indices, block_m, dim=0)
+    inv_perm = torch.argsort(sorted_token_ids)[:M * topk]
+
+    a = fp8_perm(a, sorted_token_ids // topk)
+    if a_s is not None:
+        a_s = a_s[sorted_token_ids // topk]
+
+    return a, a_s, m_indices, inv_perm
+
+
+def _moe_unpermute(out, inv_perm, topk, K, topk_weight):
+    M = topk_weight.shape[0]
+    out = out[inv_perm, ...]
+    tmp_out = out.view(-1, topk, K)
+    return (tmp_out * topk_weight.view(M, -1, 1).to(out.dtype)).sum(dim=1)
+
+
+def deep_gemm_w8a8_block_fp8_moe(M, K, a, w1, w2, w1_s, w2_s, score, topk,
+                                 block_shape):
+    """Fused moe with block-wise quantization using DeepGemm grouped gemm."""
+    num_groups = w1.shape[0]
+    M, K = a.shape
+    N = w2.shape[-1]
+
+    topk_weight, topk_ids = fused_topk(a, score.float(), topk, False)
+
+    block_m = deep_gemm.get_m_alignment_for_contiguous_layout()
+
+    _, block_k = block_shape[0], block_shape[1]
+
+    a_q, a_s = per_token_group_quant_fp8(a, block_m)
+
+    a_q, a_s, m_indices, inv_perm = _moe_permute(a_q, a_s, topk_ids,
+                                                 num_groups, topk, block_m)
+
+    inter_out = torch.zeros((a_q.shape[0], N * 2),
+                            dtype=torch.bfloat16,
+                            device=a.device)
+
+    deep_gemm.m_grouped_gemm_fp8_fp8_bf16_nt_contiguous((a_q, a_s), (w1, w1_s),
+                                                        inter_out, m_indices)
+
+    act_out = SiluAndMul().forward_native(inter_out)
+    act_out_q, act_out_s = per_token_group_quant_fp8(act_out, block_k)
+
+    out = torch.zeros(a_q.shape[0], K, dtype=torch.bfloat16, device=a.device)
+
+    deep_gemm.m_grouped_gemm_fp8_fp8_bf16_nt_contiguous(
+        (act_out_q, act_out_s), (w2, w2_s), out, m_indices)
+
+    final_out = _moe_unpermute(out, inv_perm, topk, K, topk_weight)
+
+    return final_out
+
+
 @pytest.mark.parametrize(
-    "M,N,K,block_size,out_dtype,seed",
-    itertools.product(M, N, K, BLOCK_SIZE, OUT_DTYPES, SEEDS),
-)
+    "M,N,K,E,topk,seed",
+    itertools.product(M_moe_dg, N_moe, K_moe, E, TOP_KS, SEEDS))
+@pytest.mark.skipif(not dg_available, reason="DeepGemm kernels not available.")
 @torch.inference_mode()
-def test_w8a8_block_fp8_flashinfer_matmul(M, N, K, block_size, out_dtype, seed):
-    if not has_flashinfer_fp8_blockscale_gemm():
-        pytest.skip(
-            "FlashInfer block GEMM not available (requires SM90+ and FlashInfer)"
-        )
+def test_w8a8_block_fp8_deep_gemm_fused_moe(M, N, K, E, topk, seed):
+
+    block_m = deep_gemm.get_m_alignment_for_contiguous_layout()
+    block_size = [block_m, block_m]
+    dtype = torch.bfloat16
+
     # only aligned sizes
-    if K % 128 != 0 or N % 64 != 0:
-        pytest.skip(f"Skipping test; invalid size {M}, {N}, {K}")
+    if (N % block_m != 0 or K % block_m != 0 or topk > E):
+        pytest.skip(
+            f"Skipping test; bad size m={M}, n={N}, k={K}, topk={topk}, E={E}")
+
+    if N <= 512:
+        pytest.skip("Skipping N <= 512 until performance issues solved.")
+
+    vllm_config = VllmConfig()
 
     torch.manual_seed(seed)
     fp8_info = torch.finfo(torch.float8_e4m3fn)
-    fp8_max = fp8_info.max
+    fp8_max, fp8_min = fp8_info.max, fp8_info.min
 
-    A_bf16 = (torch.rand(M, K, dtype=torch.bfloat16) - 0.5) * 2 * fp8_max
-    B_bf16 = (torch.rand(N, K, dtype=torch.bfloat16) - 0.5) * 2 * fp8_max
+    a = torch.randn((M, K), dtype=dtype) / 10
 
-    A_fp8, As_fp8 = per_token_group_quant_fp8(A_bf16, block_size[1], use_ue8m0=False)
-    B_fp8, Bs_fp8 = per_block_cast_to_fp8(B_bf16, block_size, use_ue8m0=False)
+    w1_bf16 = ((torch.rand((E, 2 * N, K), dtype=torch.bfloat16) - 0.5) * 2 *
+               fp8_max).clamp(min=fp8_min, max=fp8_max)
 
-    As = As_fp8.to(torch.float32)
-    Bs = Bs_fp8.to(torch.float32)
+    w2_bf16 = ((torch.rand((E, K, N), dtype=torch.bfloat16) - 0.5) * 2 *
+               fp8_max).clamp(min=fp8_min, max=fp8_max)
 
-    ref_out = native_w8a8_block_matmul(A_fp8, B_fp8, As, Bs, block_size, out_dtype)
+    score = torch.randn((M, E), dtype=dtype)
 
-    out = flashinfer_fp8_blockscale_gemm(
-        input=A_bf16,
-        weight=B_fp8,
-        input_scale=None,
-        weight_scale=Bs,
-        out_dtype=out_dtype,
-    )
+    block_n, block_k = block_size[0], block_size[1]
+    n_tiles_w1 = ((2 * N) + block_n - 1) // block_n
+    k_tiles_w1 = (K + block_k - 1) // block_k
+    n_tiles_w2 = (K + block_n - 1) // block_n
+    k_tiles_w2 = (N + block_k - 1) // block_k
 
-    rel_diff = torch.mean(
-        torch.abs(out.to(torch.bfloat16) - ref_out.to(torch.bfloat16))
-    ) / torch.mean(torch.abs(ref_out.to(torch.bfloat16)))
-    assert rel_diff < 0.001
+    w1 = torch.empty_like(w1_bf16, dtype=torch.float8_e4m3fn)
+    w2 = torch.empty_like(w2_bf16, dtype=torch.float8_e4m3fn)
 
+    w1_s = torch.empty((E, n_tiles_w1, k_tiles_w1), dtype=torch.float32)
+    w2_s = torch.empty((E, n_tiles_w2, k_tiles_w2), dtype=torch.float32)
 
-@pytest.mark.skipif(
-    not is_aiter_found_and_supported() or current_platform.is_fp8_fnuz(),
-    reason="AITER block-scaled FP8 GEMM requires ROCm with aiter and e4m3fn.",
-)
-@pytest.mark.parametrize(
-    "M,N,K,block_size,out_dtype,seed",
-    itertools.product(
-        M, N, [k for k in K if k % 128 == 0], BLOCK_SIZE, OUT_DTYPES, SEEDS
-    ),
-)
-@pytest.mark.parametrize(
-    "gemm,max_rel_diff",
-    # CK split-K configs reduce partial sums into the bf16 output with atomics.
-    [("ck", 0.005), ("ck_bpreshuffle", 0.005), ("triton", 0.001)],
-)
-@torch.inference_mode()
-def test_w8a8_block_fp8_aiter_matmul(
-    M, N, K, block_size, out_dtype, seed, gemm, max_rel_diff
-):
-    set_random_seed(seed)
-    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    w1_s = deep_gemm.get_col_major_tma_aligned_tensor(w1_s).contiguous()
+    w2_s = deep_gemm.get_col_major_tma_aligned_tensor(w2_s).contiguous()
 
-    A_bf16 = (torch.rand(M, K, dtype=torch.bfloat16) - 0.5) * 2 * fp8_max
-    B_bf16 = (torch.rand(N, K, dtype=torch.bfloat16) - 0.5) * 2 * fp8_max
+    assert w1_s.shape == (E, (2 * N + 127) // 128, (K + 127) // 128)
+    assert (w2.shape[-2] + block_n - 1) // block_n == w2_s.shape[-2]
 
-    A_fp8, As = per_token_group_quant_fp8(A_bf16, block_size[1], use_ue8m0=False)
-    B_fp8, Bs = per_block_cast_to_fp8(B_bf16, block_size, use_ue8m0=False)
+    for i in range(E):
+        w1[i], w1_s[i] = per_block_cast_to_fp8(w1_bf16[i])
+        w2[i], w2_s[i] = per_block_cast_to_fp8(w2_bf16[i])
 
-    ref_out = native_w8a8_block_matmul(A_fp8, B_fp8, As, Bs, block_size, out_dtype)
+    # Set the context to avoid lots of warning spam.
+    with set_current_vllm_config(vllm_config):
+        if M >= 128:
+            ref_out = deep_gemm_w8a8_block_fp8_moe(M, K, a, w1, w2, w1_s, w2_s,
+                                                   score, topk, block_size)
+        else:
+            ref_out = torch_w8a8_block_fp8_moe(a, w1, w2, w1_s, w2_s, score,
+                                               topk, block_size)
 
-    if gemm == "ck":
-        out = rocm_aiter_ops.gemm_a8w8_blockscale(
-            A_fp8, B_fp8, As, Bs, block_size, out_dtype
-        )
-    elif gemm == "triton":
-        out = rocm_aiter_ops.triton_gemm_a8w8_blockscale(
-            A_fp8, B_fp8, As, Bs, block_size, out_dtype
-        )
-    else:
-        out = rocm_aiter_ops.gemm_a8w8_blockscale_bpreshuffle(
-            A_fp8,
-            rocm_aiter_ops.shuffle_weight(B_fp8, layout=(16, 16)),
-            As.t().contiguous().t(),
-            Bs,
-            out_dtype,
-        )
+        topk_weights, topk_ids = fused_topk(a, score.float(), topk, False)
 
-    rel_diff = torch.mean(
-        torch.abs(out.to(torch.float32) - ref_out.to(torch.float32))
-    ) / torch.mean(torch.abs(ref_out.to(torch.float32)))
-    assert rel_diff < max_rel_diff
+        out = deep_gemm_moe_fp8(a, w1, w2, w1_s, w2_s, topk_weights, topk_ids)
 
+    #print(f"{out.sum()=}")
+    #print(f"{ref_out.sum()=}")
 
-@pytest.mark.skipif(
-    current_platform.is_fp8_fnuz(),
-    reason="This platform supports e4m3fnuz, not e4m3fn.",
-)
-@pytest.mark.parametrize("M", [2, 31])
-@torch.inference_mode()
-def test_flashinfer_fp8_blockscale_gemm_strided_input(M):
-    """A column slice has a row stride larger than K; the sm90 kernel only takes
-    a data pointer and used to misread rows 1..M-1."""
-    if not has_flashinfer_fp8_blockscale_gemm():
-        pytest.skip(
-            "FlashInfer block GEMM not available (requires SM90+ and FlashInfer)"
-        )
-    torch.manual_seed(0)
-    K, N = 768, 512
-    strided = torch.randn(M, 8 * K, dtype=torch.bfloat16)[:, K : 2 * K]
-    assert not strided.is_contiguous()
-    weight, weight_scale = per_block_cast_to_fp8(
-        torch.randn(N, K, dtype=torch.bfloat16), [128, 128], use_ue8m0=False
-    )
-    weight_scale = weight_scale.to(torch.float32)
+    rel_diff = (torch.mean(
+        torch.abs(out.to(torch.float32) - ref_out.to(torch.float32))) /
+                torch.mean(torch.abs(ref_out.to(torch.float32))))
 
-    expected = _flashinfer_fp8_blockscale_gemm_impl(
-        strided.contiguous(), weight, weight_scale
-    )
-    actual = _flashinfer_fp8_blockscale_gemm_impl(strided, weight, weight_scale)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "M,N,K",
-    [(1, 128, 256), (8, 256, 512), (129, 256, 256), (2, 4096, 4096)],
-)
-@torch.inference_mode()
-def test_w8a8_block_fp8_b12x_matmul(M, N, K):
-    supported, reason = B12xFp8BlockLinearKernel.is_supported()
-    if not supported:
-        pytest.skip(reason)
-
-    torch.manual_seed(M)
-    fp8_max = torch.finfo(torch.float8_e4m3fn).max
-    A_bf16 = (torch.rand(M, K, dtype=torch.bfloat16) - 0.5) * 2 * fp8_max
-    B_bf16 = (torch.rand(N, K, dtype=torch.bfloat16) - 0.5) * 2 * fp8_max
-    A_fp8, As = per_token_group_quant_fp8(A_bf16, 128, use_ue8m0=False)
-    B_fp8, Bs = per_block_cast_to_fp8(
-        B_bf16,
-        block_size=[128, 128],
-        use_ue8m0=False,
-    )
-    As = As.float()
-    Bs = Bs.float()
-
-    ref_out = native_w8a8_block_matmul(
-        A_fp8,
-        B_fp8,
-        As,
-        Bs,
-        [128, 128],
-        torch.bfloat16,
-    )
-    out = _run_b12x_fp8_block_scaled_mm(
-        A_fp8,
-        B_fp8,
-        As,
-        Bs,
-        torch.bfloat16,
-    )
-
-    rel_diff = torch.mean(torch.abs(out.float() - ref_out.float())) / torch.mean(
-        torch.abs(ref_out.float())
-    )
-    cosine = torch.nn.functional.cosine_similarity(
-        out.float().flatten(),
-        ref_out.float().flatten(),
-        dim=0,
-    )
-    # Four-way split-K uses atomic BF16 reductions, so nondeterministic atomic
-    # ordering can flap an output between adjacent BF16 values one ULP apart.
-    assert rel_diff < 0.003
-    assert cosine >= 0.99999
-
-
-@pytest.mark.skipif(
-    not FlashInferTrtllmFp8BlockLinearKernel.is_supported()[0],
-    reason="FlashInfer's TRT-LLM block-FP8 GEMM runs on SM100 and SM103 only.",
-)
-@pytest.mark.parametrize("M", [1, 7, 32, 33, 64, 512])
-@pytest.mark.parametrize(
-    "N,K",
-    [
-        (12288, 2048),
-        (2048, 4096),
-        (1024, 2048),
-        (2048, 512),
-        (4096, 256),
-        (2048, 384),  # K % 256 != 0: falls back to CUTLASS
-        (576, 7168),
-        (8192, 7168),
-    ],
-)
-@torch.inference_mode()
-def test_w8a8_block_fp8_trtllm_matmul(M, N, K):
-    """The op returns what the kernel it selects returns: this device's planned
-    skinny GEMM, else `cutlass_scaled_mm`. The skinny GEMM itself is checked in
-    test_w8a8_block_fp8_trtllm_skinny_gemm."""
-    from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm import (
-        get_skinny_fp8_block_gemm_plan,
-        shape_dynamic_skinny_fp8_block_gemm,
-    )
-
-    g = torch.Generator(device="cuda").manual_seed(0)
-    fp8 = torch.float8_e4m3fn
-    A = (torch.randn(M, K, device="cuda", generator=g) / 4).to(fp8)
-    B = (torch.randn(N, K, device="cuda", generator=g) / 4).to(fp8)
-    As = (torch.rand(K // 128, M, device="cuda", generator=g) + 0.5).t()
-    Bs = torch.rand((N + 127) // 128, K // 128, device="cuda", generator=g) + 0.5
-    config = (get_skinny_fp8_block_gemm_plan(N, K) or {}).get(M)
-    if config:
-        ref = shape_dynamic_skinny_fp8_block_gemm(A, As, B, Bs, config)
-    else:
-        ref = ops.cutlass_scaled_mm(
-            A, B.t(), out_dtype=torch.bfloat16, scale_a=As, scale_b=Bs.t()
-        )
-    out = torch.ops.vllm.trtllm_cutlass_fp8_block_gemm(A, B, As, Bs)
-    assert torch.equal(out, ref)
-
-
-@pytest.mark.skipif(
-    not FlashInferTrtllmFp8BlockLinearKernel.is_supported()[0],
-    reason="FlashInfer's TRT-LLM block-FP8 GEMM runs on SM100 and SM103 only.",
-)
-# Every entry of SM103_SKINNY_FP8_BLOCK_GEMM_PLANS; runs on SM100 too.
-@pytest.mark.parametrize(
-    "N,K,M",
-    [
-        *[
-            (n, k, m)
-            for n, k in [(2048, 4096), (1024, 2048), (2048, 512)]
-            for m in (1, 2, 4)
-        ],
-        (6144, 2048, 2),
-        (4608, 2048, 2),
-        (2048, 2048, 2),
-        (2048, 2048, 4),
-        (512, 2048, 2),
-        (512, 2048, 4),
-    ],
-)
-@torch.inference_mode()
-def test_w8a8_block_fp8_trtllm_skinny_gemm(N, K, M):
-    """Every planned skinny block-FP8 GEMM config matches `cutlass_scaled_mm`."""
-    from vllm.model_executor.kernels.linear.cute_dsl.skinny_fp8_block_gemm import (
-        SM103_SKINNY_FP8_BLOCK_GEMM_PLANS,
-        shape_dynamic_skinny_fp8_block_gemm,
-    )
-
-    config = SM103_SKINNY_FP8_BLOCK_GEMM_PLANS[(N, K)][M]
-    g = torch.Generator(device="cuda").manual_seed(0)
-    fp8 = torch.float8_e4m3fn
-    A = (torch.randn(M, K, device="cuda", generator=g) / 4).to(fp8)
-    B = (torch.randn(N, K, device="cuda", generator=g) / 4).to(fp8)
-    As = (torch.rand(K // 128, M, device="cuda", generator=g) + 0.5).t()
-    Bs = torch.rand((N + 127) // 128, K // 128, device="cuda", generator=g) + 0.5
-    ref = ops.cutlass_scaled_mm(
-        A, B.t(), out_dtype=torch.bfloat16, scale_a=As, scale_b=Bs.t()
-    )
-    out = shape_dynamic_skinny_fp8_block_gemm(A, As, B, Bs, config)
-    # Same operands; only the FP32 summation order differs.
-    atol = ref.float().abs().max().item() * 2**-8
-    torch.testing.assert_close(out, ref, rtol=2**-7, atol=atol)
+    assert rel_diff < 0.03

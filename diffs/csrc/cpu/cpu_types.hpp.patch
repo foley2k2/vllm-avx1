@@ -1,0 +1,35 @@
+diff --git a/csrc/cpu/cpu_types.hpp b/csrc/cpu/cpu_types.hpp
+index f36283a695..86916f4a26 100644
+--- a/csrc/cpu/cpu_types.hpp
++++ b/csrc/cpu/cpu_types.hpp
+@@ -4,9 +4,18 @@
+ #ifndef CPU_TYPES_HPP
+ #define CPU_TYPES_HPP
+ 
+-#if defined(__x86_64__)
+-  // x86 implementation
+-  #include "cpu_types_x86.hpp"
++#if defined(__x86_64__) || defined(_M_X64)
++  #ifdef VLLM_FORCE_SCALAR
++    // Force scalar fallback for AVX-only CPUs (no AVX2)
++    #include "cpu_types_scalar.hpp"
++  #elif defined(__AVX2__)
++    // x86 implementation with AVX2 support
++    #include "cpu_types_x86.hpp"
++  #else
++    // x86 without AVX2 - use scalar fallback (slower but functional)
++    #warning "vLLM CPU: AVX2 not available, using scalar fallback (performance will be significantly reduced)"
++    #include "cpu_types_scalar.hpp"
++  #endif
+ #elif defined(__powerpc__)
+   // ppc implementation
+   #include "cpu_types_vsx.hpp"
+@@ -41,7 +50,7 @@ namespace cpu_utils {
+ // that barrier on the thread count would otherwise deadlock.
+ inline int get_max_threads() {
+ #ifdef _OPENMP
+-  return omp_get_max_threads();
++  return vec_op::omp_get_max_threads();
+ #else
+   TORCH_WARN_ONCE(
+       "vLLM CPU was built without OpenMP; running single-threaded.");

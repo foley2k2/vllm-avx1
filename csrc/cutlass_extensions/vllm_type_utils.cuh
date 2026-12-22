@@ -2,7 +2,7 @@
 #include "cutlass/half.h"
 #include "cuda_bf16.h"
 
-#include "vllm_custom_types.cuh"
+#include "cutlass_extensions/vllm_custom_types.cuh"
 
 namespace cutlass {
 

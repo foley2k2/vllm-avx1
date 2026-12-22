@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from sglang quantization/tuning_block_wise_kernel.py
 
 import argparse
@@ -11,23 +10,18 @@ from datetime import datetime
 from typing import Any
 
 import torch
-from tqdm import tqdm
+import tqdm
+import triton
 
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-    _w8a8_triton_block_scaled_mm,
-)
+    _w8a8_block_fp8_matmul)
 from vllm.platforms import current_platform
-from vllm.triton_utils import triton
-from vllm.utils.argparse_utils import FlexibleArgumentParser
-from vllm.utils.platform_utils import get_device_name_as_file_name
+from vllm.utils import FlexibleArgumentParser
 
 mp.set_start_method("spawn", force=True)
 
-assert (
-    current_platform.is_cuda()
-    or current_platform.is_rocm()
-    or current_platform.is_xpu()
-), "Only support tune w8a8 block fp8 kernel on CUDA/ROCm/XPU device."
+assert current_platform.is_cuda(
+), "Only support tune w8a8 block fp8 kernel on CUDA device."
 
 DTYPE_MAP = {
     "float32": torch.float32,
@@ -46,7 +40,7 @@ def w8a8_block_matmul(
     config: dict[str, Any],
     output_dtype: torch.dtype = torch.float16,
 ) -> torch.Tensor:
-    """This function performs matrix multiplication with
+    """This function performs matrix multiplication with 
     block-wise quantization.
 
     It takes two input tensors `A` and `B` with scales `As` and `Bs`.
@@ -57,14 +51,12 @@ def w8a8_block_matmul(
         B: The input tensor, e.g., weight.
         As: The per-token-group quantization scale for `A`.
         Bs: The per-block quantization scale for `B`.
-        block_size: The block size for per-block quantization.
+        block_size: The block size for per-block quantization. 
                     It should be 2-dim, e.g., [128, 128].
-        config: Triton kernel launch config, e.g. tile sizes and num_warps.
-        output_dtype: The dtype of the returned tensor.
+        output_dytpe: The dtype of the returned tensor.
 
     Returns:
         torch.Tensor: The result of matmul.
-
     """
     assert len(block_size) == 2
     block_n, block_k = block_size[0], block_size[1]
@@ -79,18 +71,18 @@ def w8a8_block_matmul(
     assert triton.cdiv(N, block_n) == Bs.shape[0]
     assert triton.cdiv(K, block_k) == Bs.shape[1]
 
-    C_shape = A.shape[:-1] + (N,)
+    C_shape = A.shape[:-1] + (N, )
     C = A.new_empty(C_shape, dtype=output_dtype)
 
     def grid(META):
-        return (
-            triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
-        )
+        return (triton.cdiv(M, META["BLOCK_SIZE_M"]) *
+                triton.cdiv(N, META["BLOCK_SIZE_N"]), )
 
     if A.dtype == torch.float8_e4m3fn:
-        kernel = _w8a8_triton_block_scaled_mm
+        kernel = _w8a8_block_fp8_matmul
     else:
-        raise RuntimeError("Currently, only support tune w8a8 block fp8 kernel.")
+        raise RuntimeError(
+            "Currently, only support tune w8a8 block fp8 kernel.")
 
     kernel[grid](
         A,
@@ -113,9 +105,6 @@ def w8a8_block_matmul(
         As.stride(-1),
         Bs.stride(1),
         Bs.stride(0),
-        A_LARGE=A.numel() > 2**31,
-        B_LARGE=B.numel() > 2**31,
-        C_LARGE=C.numel() > 2**31,
         **config,
     )
 
@@ -130,39 +119,14 @@ def get_configs_compute_bound():
                 for block_n in [32, 64, 128, 256]:
                     for num_warps in [4, 8]:
                         for group_size in [1, 16, 32, 64]:
-                            configs.append(
-                                {
-                                    "BLOCK_SIZE_M": block_m,
-                                    "BLOCK_SIZE_N": block_n,
-                                    "BLOCK_SIZE_K": block_k,
-                                    "GROUP_SIZE_M": group_size,
-                                    "num_warps": num_warps,
-                                    "num_stages": num_stages,
-                                }
-                            )
-    return configs
-
-
-def get_xpu_tuning_space():
-    # NOTE: curated subset of get_configs_compute_bound(); the full grid is
-    # too slow to tune on XPU due to per-config Triton JIT compile time.
-    configs = []
-    for num_stages in [2, 3]:
-        for block_m in [32, 64, 128]:
-            for block_k in [64, 128]:
-                for block_n in [128, 256]:
-                    for num_warps in [4, 8, 16, 32]:
-                        for group_size in [1, 32]:
-                            configs.append(
-                                {
-                                    "BLOCK_SIZE_M": block_m,
-                                    "BLOCK_SIZE_N": block_n,
-                                    "BLOCK_SIZE_K": block_k,
-                                    "GROUP_SIZE_M": group_size,
-                                    "num_warps": num_warps,
-                                    "num_stages": num_stages,
-                                }
-                            )
+                            configs.append({
+                                "BLOCK_SIZE_M": block_m,
+                                "BLOCK_SIZE_N": block_n,
+                                "BLOCK_SIZE_K": block_k,
+                                "GROUP_SIZE_M": group_size,
+                                "num_warps": num_warps,
+                                "num_stages": num_stages,
+                            })
     return configs
 
 
@@ -172,7 +136,6 @@ def get_weight_shapes(tp_size):
     # cannot TP
     total = [
         (512 + 64, 7168),
-        (2112, 7168),
         ((128 + 64) * 128, 7168),
         (128 * (128 + 128), 512),
         (7168, 16384),
@@ -202,24 +165,30 @@ def get_weight_shapes(tp_size):
     return weight_shapes
 
 
-def benchmark_config(
-    A, B, As, Bs, block_size, config, out_dtype=torch.float16, num_iters=10
-):
+def benchmark_config(A,
+                     B,
+                     As,
+                     Bs,
+                     block_size,
+                     config,
+                     out_dtype=torch.float16,
+                     num_iters=10):
+
     def run():
         w8a8_block_matmul(A, B, As, Bs, block_size, config, out_dtype)
 
-    torch.accelerator.synchronize()
+    torch.cuda.synchronize()
     # JIT complication & warmup
     for _ in range(5):
         run()
-    torch.accelerator.synchronize()
+    torch.cuda.synchronize()
 
-    start_event = torch.Event(enable_timing=True)
-    end_event = torch.Event(enable_timing=True)
+    start_event = torch.cuda.Event(enable_timing=True)
+    end_event = torch.cuda.Event(enable_timing=True)
 
     latencies: list[float] = []
-    for _ in range(num_iters):
-        torch.accelerator.synchronize()
+    for i in range(num_iters):
+        torch.cuda.synchronize()
         start_event.record()
         run()
         end_event.record()
@@ -236,28 +205,27 @@ def tune(M, N, K, block_size, out_dtype, search_space, input_type):
         fp8_info = torch.finfo(torch.float8_e4m3fn)
         fp8_max, fp8_min = fp8_info.max, fp8_info.min
 
-        device = current_platform.device_type
         A_fp32 = (
-            (torch.rand(M, K, dtype=torch.float32, device=device) - 0.5) * 2 * fp8_max
-        )
+            (torch.rand(M, K, dtype=torch.float32, device="cuda") - 0.5) * 2 *
+            fp8_max)
         A = A_fp32.clamp(min=fp8_min, max=fp8_max).to(torch.float8_e4m3fn)
 
         B_fp32 = (
-            (torch.rand(N, K, dtype=torch.float32, device=device) - 0.5) * 2 * fp8_max
-        )
+            (torch.rand(N, K, dtype=torch.float32, device="cuda") - 0.5) * 2 *
+            fp8_max)
         B = B_fp32.clamp(min=fp8_min, max=fp8_max).to(torch.float8_e4m3fn)
     else:
-        raise RuntimeError("Currently, only support tune w8a8 block fp8 kernel.")
+        raise RuntimeError(
+            "Currently, only support tune w8a8 block fp8 kernel.")
 
     block_n, block_k = block_size[0], block_size[1]
     n_tiles = (N + block_n - 1) // block_n
     k_tiles = (K + block_k - 1) // block_k
 
-    As = torch.rand(M, k_tiles, dtype=torch.float32, device=device) * factor_for_scale
-    Bs = (
-        torch.rand(n_tiles, k_tiles, dtype=torch.float32, device=device)
-        * factor_for_scale
-    )
+    As = torch.rand(M, k_tiles, dtype=torch.float32,
+                    device="cuda") * factor_for_scale
+    Bs = (torch.rand(n_tiles, k_tiles, dtype=torch.float32, device="cuda") *
+          factor_for_scale)
 
     best_config = None
     best_time = float("inf")
@@ -296,11 +264,10 @@ def save_configs(
     input_type="fp8",
 ) -> None:
     os.makedirs(save_path, exist_ok=True)
-    device_name = get_device_name_as_file_name()
+    device_name = current_platform.get_device_name().replace(" ", "_")
     json_file_name = (
         f"N={N},K={K},device_name={device_name},dtype={input_type}_w8a8,"
-        f"block_shape=[{block_n},{block_k}].json"
-    )
+        f"block_shape=[{block_n},{block_k}].json")
 
     config_file_path = os.path.join(save_path, json_file_name)
     print(f"Writing best config to {config_file_path}...")
@@ -317,7 +284,7 @@ def tune_on_gpu(args_dict):
     weight_shapes = args_dict["weight_shapes"]
     args = args_dict["args"]
 
-    torch.accelerator.set_device_index(gpu_id)
+    torch.cuda.set_device(gpu_id)
     print(f"Starting tuning on GPU {gpu_id} with batch sizes {batch_sizes}")
 
     block_n = args.block_n
@@ -326,13 +293,10 @@ def tune_on_gpu(args_dict):
     save_path = args.save_path
     input_type = args.input_type
 
-    search_space = (
-        get_xpu_tuning_space()
-        if current_platform.is_xpu()
-        else get_configs_compute_bound()
-    )
+    search_space = get_configs_compute_bound()
     search_space = [
-        config for config in search_space if block_k % config["BLOCK_SIZE_K"] == 0
+        config for config in search_space
+        if block_k % config["BLOCK_SIZE_K"] == 0
     ]
 
     start = time.time()
@@ -348,11 +312,15 @@ def tune_on_gpu(args_dict):
                 out_dtype,
                 search_space,
                 input_type,
-            )
-            for batch_size in tqdm(batch_sizes, desc=f"GPU {gpu_id} - Batch sizes")
+            ) for batch_size in tqdm(batch_sizes,
+                                     desc=f"GPU {gpu_id} - Batch sizes")
         ]
-        best_configs = {M: config for M, config in zip(batch_sizes, benchmark_results)}
-        save_configs(N, K, block_n, block_k, best_configs, save_path, input_type)
+        best_configs = {
+            M: config
+            for M, config in zip(batch_sizes, benchmark_results)
+        }
+        save_configs(N, K, block_n, block_k, best_configs, save_path,
+                     input_type)
 
     end = time.time()
     print(f"Tuning on GPU {gpu_id} took {end - start:.2f} seconds")
@@ -370,15 +338,12 @@ def distribute_batch_sizes(batch_sizes, num_gpus):
 
 def main(args):
     print(args)
-    num_gpus = torch.accelerator.device_count()
+    num_gpus = torch.cuda.device_count()
     if num_gpus == 0:
         raise RuntimeError("No GPU available for tuning")
     print(f"Found {num_gpus} GPUs for parallel tuning")
 
-    if current_platform.is_xpu():
-        torch.xpu.init()
-    else:
-        torch.cuda.init()
+    torch.cuda.init()
 
     if args.batch_size is None:
         batch_sizes = [
@@ -411,14 +376,13 @@ def main(args):
 
     process_args = []
     for gpu_id in range(num_gpus):
-        process_args.append(
-            {
-                "gpu_id": gpu_id,
-                "batch_sizes": batches_per_gpu[gpu_id],
-                "weight_shapes": weight_shapes,  # Each GPU processes all weight shapes
-                "args": args,
-            }
-        )
+        process_args.append({
+            "gpu_id": gpu_id,
+            "batch_sizes": batches_per_gpu[gpu_id],
+            "weight_shapes":
+            weight_shapes,  # Each GPU processes all weight shapes
+            "args": args,
+        })
 
     ctx = mp.get_context("spawn")
     with ctx.Pool(num_gpus) as pool:
@@ -434,11 +398,13 @@ Tune triton w8a8 block fp8 for DeepSeek-V3/DeepSeek-R1:
     python3 benchmark_w8a8_block_fp8.py --tp-size 8 --input-type fp8
 Then copy to model_executor/layers/quantization/utils/configs
         """,
-        formatter_class=argparse.RawTextHelpFormatter,
-    )
+        formatter_class=argparse.RawTextHelpFormatter)
 
     parser.add_argument("--tp-size", "-tp", type=int, default=8)
-    parser.add_argument("--input-type", type=str, choices=["fp8"], default="fp8")
+    parser.add_argument("--input-type",
+                        type=str,
+                        choices=["fp8"],
+                        default="fp8")
     parser.add_argument(
         "--out-dtype",
         type=str,

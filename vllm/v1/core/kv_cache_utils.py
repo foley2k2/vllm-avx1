@@ -1,247 +1,162 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV-Cache Utilities."""
-
-import hashlib
-import math
 import os
-import weakref
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    NamedTuple,
-    NewType,
-    TypeAlias,
-    TypeVar,
-    cast,
-    overload,
-)
+from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Callable, NamedTuple, Optional
 
-from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.multimodal.utils import get_mm_features_in_window
-from vllm.utils.hashing import xxhash, xxhash_cbor
-from vllm.v1.kv_cache_interface import (
-    KVCacheConfig,
-    KVCacheGroup,
-)
+from vllm.utils import GiB_bytes, cdiv, sha256
+from vllm.v1.kv_cache_interface import (FullAttentionSpec, KVCacheConfig,
+                                        KVCacheGroupSpec, KVCacheSpec,
+                                        KVCacheTensor, MambaSpec,
+                                        SlidingWindowSpec)
+from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request
-from vllm.v1.token_buffer import token_slice
-from vllm.v1.utils import tensor_data
-
-if TYPE_CHECKING:
-    from vllm.v1.core.block_pool import BlockPool
-    from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
-    from vllm.v1.engine import EngineCoreRequest, PrefixHashConfig
-
-
-# BlockHash represents the hash of a single KV-cache block used for
-# prefix caching.  Treating it as a distinct type from `bytes` helps
-# catch accidental misuse when passing around raw byte strings.
-BlockHash = NewType("BlockHash", bytes)
-
-# `BlockHashWithGroupId` combines a `BlockHash` with its KV cache group ID.
-# It is represented as raw bytes for compactness and efficiency. The helper
-# functions below pack/unpack the `BlockHash` and group id into/from the key.
-BlockHashWithGroupId = NewType("BlockHashWithGroupId", bytes)
-
-# ExternalBlockHash is used for reproducible prefix-cache block hashing.
-# It's a union of `bytes` and `int` to keep backward compatibility
-# after we default block hashing to use sha256 bytes.
-ExternalBlockHash: TypeAlias = bytes | int
-
-
-def make_block_hash_with_group_id(
-    block_hash: BlockHash, group_id: int
-) -> BlockHashWithGroupId:
-    """Pack a `BlockHash` and group id into a `BlockHashWithGroupId`.
-
-    The group id is encoded using 4 bytes in big-endian order and appended to
-    the block hash bytes.  This representation avoids creating tuples while
-    still allowing us to recover both components when needed.
-    """
-    return BlockHashWithGroupId(block_hash + group_id.to_bytes(4, "big", signed=False))
-
-
-def get_block_hash(key: BlockHashWithGroupId) -> BlockHash:
-    """Extract the `BlockHash` from a `BlockHashWithGroupId`."""
-    return BlockHash(key[:-4])
-
-
-def get_group_id(key: BlockHashWithGroupId) -> int:
-    """Extract the group id from a `BlockHashWithGroupId`."""
-    return int.from_bytes(key[-4:], "big", signed=False)
-
-
-def maybe_convert_block_hash(hash_bytes: BlockHash) -> ExternalBlockHash:
-    if not envs.VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES:
-        return hash_bytes
-    return int.from_bytes(hash_bytes, byteorder="big") & ((1 << 64) - 1)
-
 
 logger = init_logger(__name__)
 
-# The hash seed for the first block of any prefix block sequence.
-#
-# For cryptographic hash algorithms it is derived deterministically from a fixed
-# default seed, so independent vLLM processes compute identical block hashes for
-# identical content and can share a prefix cache (e.g. KV cache reuse across
-# nodes) without extra configuration. This does not weaken collision resistance,
-# which for SHA-256 does not depend on keeping the seed secret; ``cache_salt``
-# remains the mechanism for intentional cache isolation.
-#
-# Non-cryptographic algorithms keep a per-process random seed, because a
-# predictable seed would let an attacker precompute colliding blocks offline
-# (see #12621). Setting PYTHONHASHSEED overrides the seed in both cases.
-#
-# The function `init_none_hash` initializes this variable globally.
-NONE_HASH: BlockHash
 
-# Fixed seed used when the PYTHONHASHSEED environment variable is not set and
-# the hash algorithm is cryptographic.
-DEFAULT_NONE_HASH_SEED = "vllm-none-hash"
-
-# Algorithms that are not collision resistant, so the seed must stay secret.
-_NON_CRYPTO_HASH_FUNCTIONS = frozenset({xxhash, xxhash_cbor})
-
-# The seed NONE_HASH was derived from, set by init_none_hash.
-_NONE_HASH_SEED: str | None = None
-
-
-def resolve_none_hash_seed(hash_fn: Callable[[Any], bytes]) -> str:
-    """Resolve the seed to derive NONE_HASH from.
-
-    PYTHONHASHSEED wins if set. Otherwise cryptographic algorithms get the
-    fixed default (shareable across processes) and non-cryptographic ones get
-    fresh random bytes, keeping the seed unpredictable where collision
-    resistance depends on it.
+class BlockHashType(NamedTuple):
+    """Hash value of a block (int), the token IDs in the block, and extra keys.
+    We keep a tuple of token IDs and extra keys to reduce the likelihood of
+    hash collisions when the hash value is the same. By using SHA256 however,
+    hash collisions are practically impossible.
     """
-    hash_seed = os.getenv("PYTHONHASHSEED")
-    if hash_seed is not None:
-        return hash_seed
-    if hash_fn in _NON_CRYPTO_HASH_FUNCTIONS:
-        return os.urandom(32).hex()
-    return DEFAULT_NONE_HASH_SEED
+    # Hash value of the block in an integer.
+    hash_value: int
+    # Token IDs in the block.
+    token_ids: tuple[int, ...]
+    # Extra keys for the block.
+    extra_keys: Optional[Any] = None
 
 
-def get_none_hash_seed() -> str:
-    """Return the seed NONE_HASH was derived from.
+# The hash seed for the first block of the prefix block sequence.
+#
+# Even if the hash function is the builtin hash(), we use sha256 to generate
+# the initial hash to simplify the code. This is not performance critical
+# as it is done one per process.
+#
+# We use a random value to avoid hash collisions or PYTHONHASHSEED environment
+# variable if set such that processes can share the seed if needed.
+# This aligns with the behavior of Python's hash() function, which also uses
+# a random seed if PYTHONHASHSEED is not set.
+NONE_HASH = int.from_bytes(os.urandom(32), byteorder="big") if os.getenv(
+    'PYTHONHASHSEED') is None else sha256(os.getenv('PYTHONHASHSEED'))
 
-    Components that must agree on NONE_HASH across processes (the P2P tier
-    advertises this during its connect handshake) read the resolved seed here
-    instead of re-deriving it, so they observe the random seed too. Falls back
-    to the deterministic seed before `init_none_hash` has run.
+
+class PrefixCachingMetrics:
+    """Metrics for prefix caching with a hit rate of the max recent N requests.
+
+    Args:
+        max_recent_requests: The number of the max recent requests to aggregate.
+            Defaults to 1000.
     """
-    if _NONE_HASH_SEED is None:
-        return DEFAULT_NONE_HASH_SEED
-    return _NONE_HASH_SEED
+
+    def __init__(self, max_recent_requests: int = 1000):
+        self.max_recent_requests = max_recent_requests
+        # The current aggregated values.
+        self.aggregated_requests = 0
+        self.aggregated_query_total = 0
+        self.aggregated_query_hit = 0
+        # A deque of (requests, queries, hits) for the most recent requests.
+        self.query_queue: deque[tuple[int, int, int]] = deque()
+
+    def observe(self, stats: PrefixCacheStats):
+        """Observe the prefix caching for a set of requests.
+
+        This function is called with information gathered when new requests
+        are being scheduled and are looking for computed blocks.
+
+        When there are more than `interval` requests, the oldest set of
+        requests are removed from the metrics.
+
+        Args:
+            stats: The prefix cache stats.
+        """
+        # reset_prefix_cache was invoked before the current update.
+        # Reset the metrics before aggregating the current stats.
+        if stats.reset:
+            self.reset()
+
+        # Update the metrics.
+        self.query_queue.append((stats.requests, stats.queries, stats.hits))
+        self.aggregated_requests += stats.requests
+        self.aggregated_query_total += stats.queries
+        self.aggregated_query_hit += stats.hits
+
+        # Remove the oldest stats if the number of requests exceeds.
+        if self.aggregated_requests > self.max_recent_requests:
+            old_requests, old_queries, old_hits = self.query_queue.popleft()
+            self.aggregated_requests -= old_requests
+            self.aggregated_query_total -= old_queries
+            self.aggregated_query_hit -= old_hits
+
+    def reset(self):
+        """Reset the metrics."""
+        self.aggregated_requests = 0
+        self.aggregated_query_total = 0
+        self.aggregated_query_hit = 0
+        self.query_queue.clear()
+
+    @property
+    def hit_rate(self) -> float:
+        """Calculate the hit rate for the past N requests."""
+        if self.aggregated_query_total == 0:
+            return 0.0
+        return self.aggregated_query_hit / self.aggregated_query_total
 
 
-def init_none_hash(hash_fn: Callable[[Any], bytes]):
-    global NONE_HASH, _NONE_HASH_SEED
-
-    _NONE_HASH_SEED = resolve_none_hash_seed(hash_fn)
-    if hash_fn in _NON_CRYPTO_HASH_FUNCTIONS and os.getenv("PYTHONHASHSEED") is None:
-        logger.warning(
-            "Using a random per-process NONE_HASH seed because %s is not "
-            "collision resistant. Block hashes are therefore not reproducible "
-            "across processes; set PYTHONHASHSEED to a shared value to reuse "
-            "the prefix cache across instances, or use sha256.",
-            hash_fn.__name__,
-        )
-    NONE_HASH = BlockHash(hash_fn(_NONE_HASH_SEED))
-
-
-@dataclass(slots=True)
+@dataclass
 class KVCacheBlock:
     """KV-cache block metadata."""
-
     # Block ID, ranging from 0 to num_gpu_blocks - 1.
     block_id: int
     # Reference count.
     ref_cnt: int = 0
-    # Deferred frees may contain blocks from multiple pools. Weak to avoid ref cycles.
-    pool: "weakref.ref[BlockPool] | None" = field(
-        default=None, repr=False, compare=False, kw_only=True
-    )
-    # The hash key (block hash + group id) of the block, only available
-    # when the block is full and cached.
-    block_hash: BlockHashWithGroupId | None = None
-    # Number of prefix tokens covered by block_hash. For full blocks this is
-    # the full block boundary; partial entries can end inside a cache block.
-    block_hash_num_tokens: int | None = None
+    # The hash of the block composed of (block hash, tuple of token IDs).
+    # It is only available when the block is full.
+    _block_hash: Optional[BlockHashType] = None
 
     # Used to construct a doubly linked list for free blocks.
     # These two attributes should only be manipulated by FreeKVCacheBlockQueue.
-    prev_free_block: "KVCacheBlock | None" = None
-    next_free_block: "KVCacheBlock | None" = None
+    prev_free_block: Optional["KVCacheBlock"] = None
+    next_free_block: Optional["KVCacheBlock"] = None
 
-    # Whether the block is a null block that should never be cached.
-    is_null: bool = False
+    def incr_ref(self):
+        self.ref_cnt += 1
 
-    def set_block_hash(
-        self,
-        block_hash: BlockHashWithGroupId,
-        num_tokens: int | None = None,
-    ) -> None:
-        assert self.block_hash is None and self.block_hash_num_tokens is None, (
-            "The block already has a hash. This should not happen."
-        )
-        self.block_hash = block_hash
-        self.block_hash_num_tokens = num_tokens
+    def decr_ref(self):
+        self.ref_cnt -= 1
+
+    @property
+    def block_hash(self) -> Optional[BlockHashType]:
+        return self._block_hash
+
+    @block_hash.setter
+    def block_hash(self, block_hash: BlockHashType):
+        assert self.block_hash is None, (
+            "The block already has a hash. This should not happen.")
+        self._block_hash = block_hash
 
     def reset_hash(self):
         """Reset the block hash when the block is evicted."""
-        self.block_hash = None
-        self.block_hash_num_tokens = None
+        self._block_hash = None
 
     def __repr__(self) -> str:
         # Use block_id instead of KVCacheBlock object to avoid calling __repr__
         # on KVCacheBlock object recursively.
-        prev_block_id = self.prev_free_block.block_id if self.prev_free_block else None
-        next_block_id = self.next_free_block.block_id if self.next_free_block else None
-        return (
-            f"KVCacheBlock(block_id={self.block_id}, "
-            f"ref_cnt={self.ref_cnt}, "
-            f"block_hash={self.block_hash!r}, "
-            f"block_hash_num_tokens={self.block_hash_num_tokens}, "
-            f"prev_free_block={prev_block_id}, "
-            f"next_free_block={next_block_id})"
-        )
-
-
-def null_head_len(blocks: Sequence[KVCacheBlock]) -> int:
-    """Number of leading null blocks, e.g. a sliding-window table's skipped prefix."""
-    if not blocks or not blocks[0].is_null:
-        return 0
-    lo, hi = 1, len(blocks)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if blocks[mid].is_null:
-            lo = mid + 1
-        else:
-            hi = mid
-    # All null entries are one shared object, so count() checks the run at C speed.
-    if blocks[:lo].count(blocks[0]) == lo:
-        return lo
-    return next(i for i, b in enumerate(blocks) if not b.is_null)
-
-
-_BlockSeq = TypeVar("_BlockSeq", list[KVCacheBlock], Sequence[KVCacheBlock])
-
-
-def trim_null_head(blocks: _BlockSeq) -> _BlockSeq:
-    """`blocks` without its leading null blocks; `blocks` itself if none."""
-    nhl = null_head_len(blocks)
-    return blocks[nhl:] if nhl else blocks
-
-
-class KVCacheBlockCopy(NamedTuple):
-    src_block_id: int
-    dst_block_id: int
+        prev_block_id = self.prev_free_block.block_id \
+            if self.prev_free_block else None
+        next_block_id = self.next_free_block.block_id \
+            if self.next_free_block else None
+        return (f"KVCacheBlock(block_id={self.block_id}, "
+                f"ref_cnt={self.ref_cnt}, "
+                f"_block_hash={self._block_hash}, "
+                f"prev_free_block={prev_block_id}, "
+                f"next_free_block={next_block_id})")
 
 
 class FreeKVCacheBlockQueue:
@@ -264,158 +179,52 @@ class FreeKVCacheBlockQueue:
 
     Args:
         blocks: A list of KVCacheBlock objects.
-
     """
 
     def __init__(self, blocks: list[KVCacheBlock]) -> None:
         self.num_free_blocks = len(blocks)
 
-        # Initialize doubly links of consecutive blocks
+        # Initialize the doubly linked list of free blocks.
+        self.free_list_head: Optional[KVCacheBlock] = blocks[0]
+        self.free_list_tail: Optional[KVCacheBlock] = blocks[-1]
         for i in range(self.num_free_blocks):
             if i > 0:
                 blocks[i].prev_free_block = blocks[i - 1]
             if i < self.num_free_blocks - 1:
                 blocks[i].next_free_block = blocks[i + 1]
 
-        # Create a fake head and a tail block for the doubly linked list to
-        # reduce branching in the code
-        #
-        # The implementation guaranteed that the fake head and tail
-        # are NEVER got popped, so we could safely assume each real blocks
-        # in the queue has prev and next blocks.
-        self.fake_free_list_head = KVCacheBlock(block_id=-1)
-        self.fake_free_list_tail = KVCacheBlock(block_id=-1)
-        # First block inserted via append/append_n (the cached/evict-last tail).
-        # Maintained so middle-tier blocks can be spliced before it in O(1).
-        self._cached_head: KVCacheBlock | None = None
-        if self.num_free_blocks > 0:
-            # Connect fake_head and fake_tail to the first and last block
-            # respectively.
-            self.fake_free_list_head.next_free_block = blocks[0]
-            blocks[0].prev_free_block = self.fake_free_list_head
-            self.fake_free_list_tail.prev_free_block = blocks[-1]
-            blocks[-1].next_free_block = self.fake_free_list_tail
-        else:
-            # For empty list, simply connect the fake head and tail.
-            self.fake_free_list_head.next_free_block = self.fake_free_list_tail
-            self.fake_free_list_tail.prev_free_block = self.fake_free_list_head
-
     def popleft(self) -> KVCacheBlock:
         """Pop the first free block and reduce num_free_blocks by 1.
 
         Returns:
             The first free block.
-
         """
-        head = self.fake_free_list_head
-        first_block = head.next_free_block
-        if first_block is self.fake_free_list_tail or first_block is None:
-            assert self.num_free_blocks == 0, (
-                f"num_free_blocks ({self.num_free_blocks}) is out of sync "
-                "with the free list."
-            )
+        if not self.free_list_head:
             raise ValueError("No free blocks available")
 
-        next_block = first_block.next_free_block
-        if next_block is None:
-            # This should not happen if the block is from the free list.
-            # It indicates a bug in the caller's logic.
-            raise RuntimeError(
-                "Invalid block found in popleft() "
-                "which doesn't have a valid next_free_block"
-            )
-
-        # Connect fake_head and the next block of first_block (i.e. second block
-        # or fake tail).
-        head.next_free_block = next_block
-        next_block.prev_free_block = head
-
-        if first_block is self._cached_head:
-            self._cached_head = (
-                next_block if next_block is not self.fake_free_list_tail else None
-            )
-
-        # Remove the block from the linked list.
-        first_block.prev_free_block = first_block.next_free_block = None
-
-        self.num_free_blocks -= 1
-        return first_block
-
-    def popleft_n(self, n: int) -> list[KVCacheBlock]:
-        """Pop the first n free blocks and reduce num_free_blocks by n.
-
-        Args:
-            n: The number of blocks to pop.
-
-        Returns:
-            A list of n free blocks.
-
-        """
-        if n == 0:
-            return []
-        assert self.num_free_blocks >= n
-        self.num_free_blocks -= n
-
-        curr_block = self.fake_free_list_head.next_free_block
-        if n == 1:
-            assert curr_block is not None
-            next_block = curr_block.next_free_block
-            curr_block.prev_free_block = None
-            curr_block.next_free_block = None
-            if next_block is not None:
-                self.fake_free_list_head.next_free_block = next_block
-                next_block.prev_free_block = self.fake_free_list_head
-            if curr_block is self._cached_head:
-                self._cached_head = (
-                    next_block if next_block is not self.fake_free_list_tail else None
-                )
-            return [curr_block]
-
-        # Pop n blocks from the head of the list
-        ret = []
-        for _ in range(n):
-            assert curr_block is not None
-            ret.append(curr_block)
-            last_block = curr_block
-            curr_block = curr_block.next_free_block
-            # Reset prev_free_block and next_free_block of all popped blocks
-            last_block.prev_free_block = None
-            last_block.next_free_block = None
-
-        if curr_block is not None:
-            # The queue is not empty, connect the fake head to
-            # the new first block.
-            self.fake_free_list_head.next_free_block = curr_block
-            curr_block.prev_free_block = self.fake_free_list_head
-        if self._cached_head is not None and self._cached_head.prev_free_block is None:
-            self._cached_head = (
-                curr_block if curr_block is not self.fake_free_list_tail else None
-            )
-        return ret
+        block = self.free_list_head
+        self.remove(block)
+        return block
 
     def remove(self, block: KVCacheBlock) -> None:
         """Remove a block in the free list and reduce num_free_blocks by 1.
 
         Args:
             block: The block to remove.
-
         """
-        prev_block = block.prev_free_block
-        next_block = block.next_free_block
-        if prev_block is None or next_block is None:
-            # This should not happen if the block is from the free list.
-            # It indicates a bug in the caller's logic.
-            raise RuntimeError(f"remove() called on an invalid block: {block}")
+        if block.prev_free_block is not None:
+            # Link the previous block to the next block.
+            block.prev_free_block.next_free_block = block.next_free_block
+        if block.next_free_block is not None:
+            # Link the next block to the previous block.
+            block.next_free_block.prev_free_block = block.prev_free_block
 
-        # Link the previous block to the next block.
-        prev_block.next_free_block = next_block
-        # Link the next block to the previous block.
-        next_block.prev_free_block = prev_block
-
-        if block is self._cached_head:
-            self._cached_head = (
-                next_block if next_block is not self.fake_free_list_tail else None
-            )
+        if block == self.free_list_head:
+            # Update the head if the block is the head.
+            self.free_list_head = block.next_free_block
+        if block == self.free_list_tail:
+            # Update the tail if the block is the tail.
+            self.free_list_tail = block.prev_free_block
 
         # Remove the block from the linked list.
         block.prev_free_block = block.next_free_block = None
@@ -427,144 +236,56 @@ class FreeKVCacheBlockQueue:
 
         Args:
             block: The block to append.
-
         """
-        tail = self.fake_free_list_tail
-        last_block = tail.prev_free_block
-        if last_block is None:
-            raise RuntimeError(
-                "prev_free_block of fake_free_list_tail should always exist"
-            )
-        # Connect the new block after the last block.
-        last_block.next_free_block = block
-        block.prev_free_block = last_block
+        if self.free_list_tail is not None:
+            # Link the last block to the new block.
+            self.free_list_tail.next_free_block = block
+            block.prev_free_block = self.free_list_tail
+            self.free_list_tail = block
+        else:
+            # The free list is empty.
+            assert self.free_list_head is None
+            self.free_list_head = self.free_list_tail = block
 
-        # Connect the fake tail after the new block.
-        block.next_free_block = tail
-        tail.prev_free_block = block
-
-        if self._cached_head is None:
-            self._cached_head = block
-
+        block.next_free_block = None
         self.num_free_blocks += 1
-
-    def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
-        """Put a list of blocks at the front of the free list."""
-        if len(blocks) == 0:
-            return
-
-        first_block = self.fake_free_list_head.next_free_block
-        assert first_block is not None, (
-            "next_free_block of fake_free_list_head should always exist"
-        )
-
-        prev_block = self.fake_free_list_head
-        for block in blocks:
-            block.prev_free_block = prev_block
-            prev_block.next_free_block = block
-            prev_block = block
-
-        prev_block.next_free_block = first_block
-        first_block.prev_free_block = prev_block
-
-        self.num_free_blocks += len(blocks)
-
-    def append_n(self, blocks: list[KVCacheBlock]) -> None:
-        """Put a list of blocks back into the free list
-
-        Args:
-            blocks: The blocks to append.
-
-        """
-        if not blocks:
-            return
-
-        tail = self.fake_free_list_tail
-        last_block = tail.prev_free_block
-        assert last_block is not None, (
-            "prev_free_block of fake_free_list_tail should always exist"
-        )
-        # Add inter-connections between consecutive blocks
-        for block in blocks:
-            block.prev_free_block = last_block
-            last_block.next_free_block = block
-            last_block = block
-
-        # Connect the last block of <blocks> to the fake tail
-        last_block.next_free_block = tail
-        tail.prev_free_block = last_block
-
-        if self._cached_head is None:
-            self._cached_head = blocks[0]
-
-        self.num_free_blocks += len(blocks)
-
-    def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
-        """Insert blocks right before the first appended block (or at the tail
-        if none exist), preserving FIFO order among inserted blocks."""
-        if not blocks:
-            return
-        target = (
-            self._cached_head
-            if self._cached_head is not None
-            else self.fake_free_list_tail
-        )
-        prev_block = target.prev_free_block
-        assert prev_block is not None
-        for block in blocks:
-            block.prev_free_block = prev_block
-            prev_block.next_free_block = block
-            prev_block = block
-        prev_block.next_free_block = target
-        target.prev_free_block = prev_block
-        self.num_free_blocks += len(blocks)
-
-    def reset_cached_head(self) -> None:
-        self._cached_head = None
 
     def get_all_free_blocks(self) -> list[KVCacheBlock]:
         """Get all free blocks in the free list. Mainly used for testing.
 
         Returns:
             A list of free blocks.
-
         """
         ret = []
-        if self.fake_free_list_head.next_free_block is None:
-            raise RuntimeError(
-                "next_free_block of fake_free_list_head should always exist"
-            )
-        # Start from the first block
-        curr_block: KVCacheBlock = self.fake_free_list_head.next_free_block
-        # As long as next_free_block is available, we haven't reached to
-        # the fake tail yet.
-        while curr_block.next_free_block is not None:
+        curr_block = self.free_list_head
+        while curr_block is not None:
             ret.append(curr_block)
             curr_block = curr_block.next_free_block
         return ret
 
-    def iter_blocks_after(
-        self,
-        cursor: KVCacheBlock | None,
-    ) -> Iterator[KVCacheBlock]:
-        """Iterate free blocks in eviction order after the cursor."""
-        if cursor is None:
-            curr_block = self.fake_free_list_head.next_free_block
-        else:
-            curr_block = cursor.next_free_block
 
-        while curr_block is not None and curr_block is not self.fake_free_list_tail:
-            yield curr_block
-            curr_block = curr_block.next_free_block
+def need_extra_keys(request: Request) -> bool:
+    """Check whether the blocks allocated to this request need extra hash keys.
+
+    Args:
+        request (Request): The request.
+
+    Returns:
+        bool: Whether blocks allocated to this request need extra hash keys.
+    """
+
+    # Multimodal requests need to include the MM hash.
+    # LoRA requests need to include the LoRA ID.
+    return bool(request.mm_positions) or (request.lora_request is not None)
 
 
-def _gen_mm_extra_hash_keys(
-    request: Request, start_token_idx: int, end_token_idx: int, start_mm_idx: int
-) -> tuple[list[Any], int]:
+def _gen_mm_extra_hash_keys(request: Request, start_token_idx: int,
+                            end_token_idx: int,
+                            start_mm_idx: int) -> tuple[list[Any], int]:
     """Generate extra keys related to MultiModal request for block hash
     computation. For multi-modal inputs, the extra keys are
-    ("mm", mm_hash, start_offset) tuples that indicate a mm input contained
-    in the block and its starting offset in the block tokens.
+    (mm_hash, start_offset) that indicate a mm input contained in the
+    block and its starting offset in the block tokens.
 
     Args:
         request: The request object.
@@ -574,43 +295,43 @@ def _gen_mm_extra_hash_keys(
 
     Returns:
         A tuple of extra keys and the next multi-modal index.
-
     """
     extra_keys: list[Any] = []
 
-    mm_features = request.mm_features
-    if not mm_features:
+    mm_positions, mm_hashes = request.mm_positions, request.mm_hashes
+    if not mm_positions:
         return extra_keys, start_mm_idx
 
-    # Note that we assume mm_features are sorted by mm_position.offset.
+    if mm_positions and len(mm_positions) != len(mm_hashes):
+        raise ValueError(
+            "The number of multi-modal positions and hashes must match. This "
+            "is likely because you do not enable MM preprocessor hashing. "
+            "Please set disable_mm_preprocessor_cache=False.")
+
+    # Note that we assume mm_positions is sorted by offset.
     # We do not need to check all mm inputs if the start token index is out of
     # range. This usually happens in the late prefill phase and decoding phase.
-    last_pos = mm_features[-1].mm_position
-    if last_pos.offset + last_pos.length <= start_token_idx:
+    if mm_positions[-1].offset + mm_positions[-1].length < start_token_idx:
         return extra_keys, start_mm_idx
 
     # Support start_mm_idx == -1 to indicate the last mm input.
     if start_mm_idx < 0:
-        assert -start_mm_idx <= len(mm_features)
-        start_mm_idx = len(mm_features) + start_mm_idx
+        assert -start_mm_idx <= len(mm_positions)
+        start_mm_idx = len(mm_positions) + start_mm_idx
 
     curr_mm_idx = start_mm_idx
-    while mm_features and curr_mm_idx < len(mm_features):
-        mm_feature = mm_features[curr_mm_idx]
-        assert mm_feature.identifier is not None
-        offset = mm_feature.mm_position.offset
-        length = mm_feature.mm_position.length
+    while mm_positions and curr_mm_idx < len(mm_positions):
+        assert mm_hashes[curr_mm_idx] is not None
+        offset = mm_positions[curr_mm_idx].offset
+        length = mm_positions[curr_mm_idx].length
         if end_token_idx > offset:
-            if start_token_idx >= offset + length:
+            if start_token_idx > offset + length:
                 # This block has passed the current mm input.
                 curr_mm_idx += 1
                 continue
 
-            # The block contains the current mm input. Include its offset
-            # relative to the start of the block so prefix-cache keys stay
-            # distinct when the same MM item appears at different positions
-            # within otherwise-identical placeholder blocks.
-            extra_keys.append(("mm", mm_feature.identifier, offset - start_token_idx))
+            # The block contains the current mm input.
+            extra_keys.append(mm_hashes[curr_mm_idx])
 
             if end_token_idx >= offset + length:
                 # If this block contains the end of the current mm input,
@@ -626,59 +347,26 @@ def _gen_mm_extra_hash_keys(
     return extra_keys, curr_mm_idx
 
 
-def _gen_lora_extra_hash_keys(request: Request) -> list[tuple[str, str, str]]:
+def _gen_lora_extra_hash_keys(request: Request) -> list[int]:
     """Generate extra keys related to LoRA for block hash computation.
 
-    The adapter path is included so that re-pointing a LoRA name at a different
-    adapter does not reuse KV computed with the previous one.
-
     Args:
         request: The request object.
 
     Returns:
-        Return the LoRA name and path of the request if it is a LoRA request.
-        Return empty list otherwise.
-
+        Return LoRA id of the request if it is a LoRA request. Return empty
+        list otherwise.
     """
-    lora_request = request.lora_request
-    if not lora_request:
+    if not request.lora_request:
         return []
-    return [("lora", lora_request.lora_name, lora_request.lora_path)]
-
-
-def _gen_prompt_embeds_extra_hash_keys(
-    request: Request, start_token_idx: int, end_token_idx: int
-) -> list[tuple[str, bytes]]:
-    """Generate extra keys related to prompt embeds for block hash computation.
-
-    Args:
-        request: The request object.
-        start_token_idx: The start token index of the block.
-        end_token_idx: The end token index of the block.
-
-    Returns:
-        Return a stable hash of the block prompt embeddings if prompt embeds
-        are present. Return empty list otherwise.
-
-    """
-    if request.prompt_embeds is None:
-        return []
-    block_range = (start_token_idx, end_token_idx)
-    embeds_hash = request._prompt_embeds_per_block_hashes.get(block_range)
-    if embeds_hash is None:
-        block_prompt_embeds = request.prompt_embeds[start_token_idx:end_token_idx]
-        # Hash prompt embeds once per block and cache on request
-        embeds_hash = hashlib.sha256(tensor_data(block_prompt_embeds)).digest()
-        request._prompt_embeds_per_block_hashes[block_range] = embeds_hash
-    return [("prompt_embeds", embeds_hash)]
+    return [request.lora_request.lora_int_id]
 
 
 def generate_block_hash_extra_keys(
-    request: Request, start_token_idx: int, end_token_idx: int, start_mm_idx: int
-) -> tuple[tuple[Any, ...] | None, int]:
+        request: Request, start_token_idx: int, end_token_idx: int,
+        start_mm_idx: int) -> tuple[Optional[tuple[Any, ...]], int]:
     """Generate extra keys for the block hash. The extra keys can come from
-    the multi-modal inputs, request specific metadata (e.g., LoRA names), and
-    hashed data from prompt embeddings.
+    the multi-modal inputs and request specific metadata (e.g., LoRA ID).
 
     Args:
         request: The request object.
@@ -688,25 +376,13 @@ def generate_block_hash_extra_keys(
 
     Returns:
         A tuple of extra keys and the next multi-modal index.
-
     """
     mm_extra_keys: list[Any]
     mm_extra_keys, new_start_mm_idx = _gen_mm_extra_hash_keys(
-        request, start_token_idx, end_token_idx, start_mm_idx
-    )
-    lora_extra_keys = _gen_lora_extra_hash_keys(request)
-    cache_salt_keys: list[tuple[str, str]] = (
-        [("cache_salt", request.cache_salt)]
-        if (start_token_idx == 0 and request.cache_salt)
-        else []
-    )
-    prompt_embeds_keys = _gen_prompt_embeds_extra_hash_keys(
-        request, start_token_idx, end_token_idx
-    )
+        request, start_token_idx, end_token_idx, start_mm_idx)
+    lora_extra_keys: list[int] = _gen_lora_extra_hash_keys(request)
 
-    extra_keys: list[Any] = (
-        lora_extra_keys + mm_extra_keys + cache_salt_keys + prompt_embeds_keys
-    )
+    extra_keys: list[Any] = lora_extra_keys + mm_extra_keys
 
     if not extra_keys:
         return None, new_start_mm_idx
@@ -714,48 +390,17 @@ def generate_block_hash_extra_keys(
     return tuple(extra_keys), new_start_mm_idx
 
 
-def to_event_extra_keys(
-    extra_keys: Iterable[tuple[Any, ...] | None] | None,
-) -> list[tuple[Any, ...] | None] | None:
-    """Convert block-hash extra keys to the untagged per-block list published
-    in KV events.
-
-    External KV event consumers parse the pre-tagging shapes: bare LoRA names
-    and cache salts, `(mm_identifier, offset)` pairs and bare prompt-embeds
-    digests. Events keep that format until consumers handle the tagged keys.
-
-    Args:
-        extra_keys: One entry per block, each as returned by
-            `generate_block_hash_extra_keys`, or None.
-
-    Returns:
-        One untagged entry per block, or None if there are no entries.
-
-    """
-    if not extra_keys:
-        return None
-    event_keys = [
-        None
-        if keys is None
-        else tuple(key[1:] if key[0] == "mm" else key[1] for key in keys)
-        for keys in extra_keys
-    ]
-    return event_keys or None
-
-
 def hash_block_tokens(
-    hash_function: Callable[[Any], bytes],
-    parent_block_hash: BlockHash | None,
-    curr_block_token_ids: Sequence[int],
-    extra_keys: tuple[Any, ...] | None = None,
-) -> BlockHash:
+        hash_function: Callable,
+        parent_block_hash: Optional[int],
+        curr_block_token_ids: Sequence[int],
+        extra_keys: Optional[tuple[Any, ...]] = None) -> BlockHashType:
     """Computes a hash value corresponding to the contents of a block and
     the contents of the preceding block(s). The hash value is used for
     prefix caching. We use LRU cache for this function to avoid recomputing
     hash values for the same block contents.
 
     Args:
-        hash_function: The hash function used to compute block hash.
         parent_block_hash: The hash of the parent block. None
             if this is the first block.
         curr_block_token_ids: A list of token ids in the current
@@ -765,552 +410,485 @@ def hash_block_tokens(
     Returns:
         The hash value of the block and the token ids in the block.
         The entire tuple is used as the hash key of the block.
-
     """
     if not parent_block_hash:
         parent_block_hash = NONE_HASH
 
     curr_block_token_ids_tuple = tuple(curr_block_token_ids)
-    return BlockHash(
-        hash_function((parent_block_hash, curr_block_token_ids_tuple, extra_keys))
-    )
+    return BlockHashType(
+        hash_function(
+            (parent_block_hash, curr_block_token_ids_tuple, extra_keys)),
+        curr_block_token_ids_tuple, extra_keys)
 
 
-def resolve_dcp_kv_block_size(group: KVCacheGroup, dcp_world_size: int) -> int:
-    """Return the token span of a group's cache block under DCP."""
-    return group.block_size * (dcp_world_size if group.dcp_sharded else 1)
-
-
-def is_mamba_group(group: KVCacheGroup) -> bool:
-    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-
-    return issubclass(group.manager_cls, MambaManager)
-
-
-def is_mamba_prefix_caching_group(group: KVCacheGroup) -> bool:
-    """Whether `group` holds Mamba state with prefix caching enabled."""
-    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-
-    config = group.manager_config
-    return (
-        isinstance(config.params, MambaManager.Params)
-        and config.params.enable_prefix_caching
-    )
-
-
-def _unsupported_fine_grained_managers(
-    kv_cache_groups: Sequence[KVCacheGroup],
-    hash_block_size: int,
-    dcp_world_size: int,
-    manager_classes: Sequence[type["SingleTypeKVCacheManager"]] | None = None,
-) -> list[str]:
-    classes = (
-        manager_classes
-        if manager_classes is not None
-        else [group.manager_cls for group in kv_cache_groups]
-    )
-    return sorted(
-        {
-            manager_cls.__name__
-            for group, manager_cls in zip(kv_cache_groups, classes)
-            if group.prefix_cacheable
-            and not manager_cls.supports_fine_grained_hash_lookup
-            and resolve_dcp_kv_block_size(group, dcp_world_size) != hash_block_size
-        }
-    )
-
-
-def partial_hash_hits_enabled(
-    kv_cache_groups: Sequence[KVCacheGroup],
-    hash_block_size: int,
-    dcp_world_size: int = 1,
-    manager_classes: Sequence[type["SingleTypeKVCacheManager"]] | None = None,
-) -> bool:
-    """Whether aligned Mamba states support sub-block prefix-cache hits.
-
-    If `manager_classes` (one per group) is given, also require every other
-    prefix-cacheable group to support fine-grained lookups.
-    """
-    if not any(
-        is_mamba_prefix_caching_group(group)
-        and (
-            (dcp_world_size == 1 and group.block_size > hash_block_size)
-            or (dcp_world_size > 1 and group.block_size >= hash_block_size)
-        )
-        for group in kv_cache_groups
-    ):
-        return False
-    if manager_classes is None:
-        return True
-    unsupported_managers = _unsupported_fine_grained_managers(
-        kv_cache_groups, hash_block_size, dcp_world_size, manager_classes
-    )
-    if unsupported_managers:
-        logger.warning_once(
-            "Disabling fine-grained prefix-cache hits because these KV "
-            "cache managers require block-aligned lookups: %s.",
-            ", ".join(unsupported_managers),
-        )
-        return False
-    return True
-
-
-def resolve_kv_cache_block_sizes(
-    kv_cache_config: KVCacheConfig,
-    vllm_config: VllmConfig,
-) -> tuple[int, int]:
-    """Resolve (scheduler_block_size, hash_block_size).
-
-    - `scheduler_block_size` is the token-alignment invariant used by the
-      scheduler (e.g. for `num_computed_tokens` rounding). Single group:
-      `cache_config.block_size * dcp`. Multiple groups: LCM of every
-      group's effective block size. Attention groups are scaled by DCP;
-      Mamba groups keep their full per-rank state and are not scaled.
-    - `hash_block_size` is the granularity at which `Request.block_hashes`
-      is computed. Single group: equals scheduler block size, and any other
-      `cache_config.prefix_match_unit` is rejected while block hashing is
-      active. Multiple groups:
-      `cache_config.prefix_match_unit` override if set, else the GCD of
-      group block sizes; every group's block size must be divisible by it.
-      An explicit override is also rejected if prefix-cache hits would fall
-      back to `scheduler_block_size` instead of landing on it.
-      Returns the scheduler block size (i.e. disables finer hashing) if block
-      hashing is inactive, or prefix caching is off for a mamba group.
-    """
-    cache_config = vllm_config.cache_config
-    dcp = vllm_config.parallel_config.decode_context_parallel_size
-    groups = kv_cache_config.kv_cache_groups
-
-    if len(groups) <= 1:
-        if groups and not groups[0].dcp_sharded:
-            dcp = 1
-        bs = cache_config.block_size * dcp
-        # Reject a prefix_match_unit that would otherwise be silently ignored.
-        if (
-            cache_config.prefix_match_unit not in (None, bs)
-            and len(groups) == 1
-            and (
-                cache_config.enable_prefix_caching
-                or vllm_config.kv_transfer_config is not None
-            )
-        ):
-            raise ValueError(
-                f"Invalid prefix_match_unit={cache_config.prefix_match_unit}; "
-                "with a single KV cache group, prefix-cache hits land on the "
-                f"block size ({bs}). Unset it or set it to {bs}."
-            )
-        return bs, bs
-
-    group_block_sizes = [resolve_dcp_kv_block_size(g, dcp) for g in groups]
-    scheduler_block_size = math.lcm(*group_block_sizes)
-
-    logger.info_once("kv cache group sizes %s", tuple(group_block_sizes))
-    logger.info_once("kv lcm block sizes %s", scheduler_block_size)
-
-    # Block hashes are only consumed by prefix caching and KV connectors
-    # (P/D, offloading); when neither is active, keep hash_block_size equal
-    # to the scheduler block size.
-    connector_enabled = vllm_config.kv_transfer_config is not None
-    if not (cache_config.enable_prefix_caching or connector_enabled):
-        return scheduler_block_size, scheduler_block_size
-
-    # Mamba groups without prefix caching break divisibility; back off to the
-    # scheduler block size. Read the flag from the resolved group because its
-    # block size may have been updated independently of cache_config.
-    if any(
-        is_mamba_group(group) and not is_mamba_prefix_caching_group(group)
-        for group in groups
-    ):
-        return scheduler_block_size, scheduler_block_size
-
-    hashing_sizes = [
-        block_size
-        for group, block_size in zip(groups, group_block_sizes)
-        if group.prefix_cacheable
-    ] or group_block_sizes
-    requested = cache_config.prefix_match_unit
-    hash_block_size = requested if requested is not None else math.gcd(*hashing_sizes)
-    if any(bs % hash_block_size != 0 for bs in hashing_sizes):
-        raise ValueError(
-            f"Invalid prefix_match_unit={hash_block_size}; prefix-cacheable "
-            "KV cache group block sizes must be divisible by prefix_match_unit. "
-            f"Got group block sizes={group_block_sizes}, "
-            f"prefix-cacheable={hashing_sizes}."
-        )
-    has_mamba_partial_hits = partial_hash_hits_enabled(groups, hash_block_size, dcp)
-    unsupported_managers = (
-        _unsupported_fine_grained_managers(groups, hash_block_size, dcp)
-        if has_mamba_partial_hits
-        else []
-    )
-    cache_hit_alignment = (
-        hash_block_size
-        if has_mamba_partial_hits and not unsupported_managers
-        else scheduler_block_size
-    )
-    if (
-        cache_config.enable_prefix_caching
-        and requested is not None
-        and cache_hit_alignment != requested
-    ):
-        if unsupported_managers:
-            raise ValueError(
-                f"Invalid prefix_match_unit={requested}; partial cache hits "
-                "would be disabled because these KV cache managers require "
-                f"block-aligned lookups: {', '.join(unsupported_managers)}. "
-                f"Got group block sizes={group_block_sizes}."
-            )
-        if not connector_enabled:
-            raise ValueError(
-                f"Invalid prefix_match_unit={requested}; prefix-cache hits "
-                "for this layout land on the scheduler block size "
-                f"({scheduler_block_size}). Unset it or set it to "
-                f"{scheduler_block_size}."
-            )
-    prefix_alignments = {
-        spec.tokens_per_state
-        for group in groups
-        if group.prefix_cacheable
-        for spec in group.kv_cache_specs.values()
-        if isinstance(spec.tokens_per_state, int) and spec.tokens_per_state > 1
-    }
-    if any(cache_hit_alignment % alignment for alignment in prefix_alignments):
-        raise ValueError(
-            f"Invalid prefix_match_unit={hash_block_size}; prefix-cache boundaries "
-            "must align with each spec's per-state compression. "
-            f"Got alignments={sorted(prefix_alignments)}."
-        )
-    return scheduler_block_size, hash_block_size
-
-
-def resolve_cache_hit_alignment_tokens(
-    kv_cache_config: KVCacheConfig,
-    vllm_config: VllmConfig,
-    scheduler_block_size: int,
-    hash_block_size: int,
-) -> int:
-    """Token granularity at which prefix-cache hits land.
-
-    Mirrors the alignment the hybrid KV cache coordinator pushes to its
-    managers: fine-grained hits land on `hash_block_size`, all others on
-    `scheduler_block_size`.
-    """
-    groups = kv_cache_config.kv_cache_groups
-    if not vllm_config.cache_config.enable_prefix_caching or len(groups) <= 1:
-        return scheduler_block_size
-    manager_classes = [group.manager_cls for group in groups]
-    if partial_hash_hits_enabled(
-        groups,
-        hash_block_size,
-        vllm_config.parallel_config.decode_context_parallel_size,
-        manager_classes,
-    ):
-        return hash_block_size
-    return scheduler_block_size
-
-
-def get_request_block_hasher(
-    hash_block_size: int,
-    caching_hash_fn: Callable[[Any], bytes],
-    num_hash_lookahead_tokens: int = 0,
-) -> Callable[[Request], list[BlockHash]]:
-    """Returns a function which computes the list of un-computed block hashes
-    of a request.
-
-    Hashes are computed at `hash_block_size` granularity and chained over the
-    full prefix, so each hash uniquely fingerprints the prefix ending at its
-    boundary. Coarser group block sizes and partial-cache boundaries reuse
-    these hashes directly (see `BlockHashListWithBlockSize`).
-
-    With `num_hash_lookahead_tokens` (L) > 0, each hash also covers the L
-    tokens after its block, which the drafter's KV at the block's last position
-    depends on, so it is emitted only once those tokens exist. The block tokens
-    stay the hashed tokens; the extra keys become `(E, *tokens)`, where `E`
-    covers the block and those tokens.
-    """
-
-    def request_block_hasher(request: Request) -> list[BlockHash]:
-        start_token_idx = len(request.block_hashes) * hash_block_size
-        num_tokens = request.num_tokens - num_hash_lookahead_tokens
-
-        if start_token_idx + hash_block_size > num_tokens:
-            # Early stop when there no new full blocks created.
-            return []
-
-        curr_mm_idx = 0
-        mm_features = request.mm_features
-        if start_token_idx > 0 and mm_features:
-            last_mm_pos = mm_features[-1].mm_position
-            if last_mm_pos.offset + last_mm_pos.length > start_token_idx:
-                curr_mm_idx, _ = get_mm_features_in_window(
-                    mm_features,
-                    start_token_idx,
-                    start_token_idx + hash_block_size,
-                )
-
-        prev_block_hash_value = (
-            request.block_hashes[-1] if request.block_hashes else None
-        )
-        new_block_hashes: list[BlockHash] = []
-        while True:
-            end_token_idx = start_token_idx + hash_block_size
-            if end_token_idx > num_tokens:
-                # We only hash full blocks
-                break
-
-            # MM and LoRA requests need extra keys for block-hash computation.
-            if num_hash_lookahead_tokens:
-                hash_end_token_idx = end_token_idx + num_hash_lookahead_tokens
-                extra_keys, curr_mm_idx = generate_lookahead_block_hash_extra_keys(
-                    request,
-                    start_token_idx,
-                    end_token_idx,
-                    hash_end_token_idx,
-                    curr_mm_idx,
-                )
-                if num_hash_lookahead_tokens == 1:
-                    extra_keys = (extra_keys, request.all_token_ids[end_token_idx])
-                else:
-                    extra_keys = (
-                        extra_keys,
-                        *request.all_token_ids[end_token_idx:hash_end_token_idx],
-                    )
-            else:
-                extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
-                    request, start_token_idx, end_token_idx, curr_mm_idx
-                )
-
-            # Compute the hash of the current block.
-            block_tokens = token_slice(
-                request._all_token_ids, start_token_idx, end_token_idx
-            )
-            block_hash = hash_block_tokens(
-                caching_hash_fn, prev_block_hash_value, block_tokens, extra_keys
-            )
-
-            new_block_hashes.append(block_hash)
-            start_token_idx += hash_block_size
-            prev_block_hash_value = block_hash
-
-        return new_block_hashes
-
-    return request_block_hasher
-
-
-def frontend_block_hashes(
-    request: "EngineCoreRequest", prefix_hash_config: "PrefixHashConfig | None"
-) -> list[BlockHash] | None:
-    """Return the frontend's prompt block hashes, unless their count doesn't
-    match the prompt, in which case the engine hashes the prompt itself."""
-    block_hashes = request.block_hashes
-    if block_hashes is None:
-        return None
-    prompt_ids = request.prompt_token_ids
-    prompt_len = len(prompt_ids) if prompt_ids is not None else 0
-    # The engine hashes a block once its lookahead tokens exist too.
-    if prefix_hash_config is None or len(block_hashes) != (
-        max(prompt_len - prefix_hash_config.num_lookahead_tokens, 0)
-        // prefix_hash_config.hash_block_size
-    ):
-        logger.warning_once(
-            "Ignoring frontend-computed prompt block hashes that don't match the "
-            "engine's prefix hash config; hashing prompts in the engine instead."
-        )
-        return None
-    return cast(list[BlockHash], block_hashes)
-
-
-def generate_lookahead_block_hash_extra_keys(
-    request: Request,
-    start_token_idx: int,
-    end_token_idx: int,
-    hash_end_token_idx: int,
-    start_mm_idx: int,
-) -> tuple[tuple[Any, ...] | None, int]:
-    """Generate extra keys for the block and its lookahead tokens.
-
-    Rewind the MM index to retain inputs overlapping the next block.
-    """
-    extra_keys, mm_idx = generate_block_hash_extra_keys(
-        request, start_token_idx, hash_end_token_idx, start_mm_idx
-    )
-    while mm_idx > 0:
-        mm_position = request.mm_features[mm_idx - 1].mm_position
-        if mm_position.offset + mm_position.length <= end_token_idx:
-            break
-        mm_idx -= 1
-    return extra_keys, mm_idx
-
-
-def get_max_concurrency_for_kv_cache_config(
-    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
-) -> float:
-    """Get the maximum concurrency for the given KV cache configuration.
-
-    A request at max_model_len consumes whole blocks from each group's block
-    table, and all device groups draw those block ids from one shared pool, so
-    the per-request total is the sum over groups.
-
-    Host groups use a separate pool; the smaller concurrency limit applies.
-    """
-    num_blocks_per_request = 0
-    host_blocks_per_request = 0
-    for group in kv_cache_config.kv_cache_groups:
-        required = group.max_allocated_blocks_per_request(vllm_config)
-        if group.host_resident:
-            host_blocks_per_request += required
-        else:
-            num_blocks_per_request += required
-    limits = [kv_cache_config.num_blocks / num_blocks_per_request]
-    if host_blocks_per_request:
-        assert kv_cache_config.hisparse_host_num_blocks is not None
-        limits.append(
-            kv_cache_config.hisparse_host_num_blocks / host_blocks_per_request
-        )
-    return min(limits)
-
-
-def get_kv_cache_capacity(
-    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
-) -> tuple[int, float]:
-    """Get the group-aware KV cache token capacity and max concurrency."""
-    max_model_len = vllm_config.model_config.max_model_len
-    max_concurrency = get_max_concurrency_for_kv_cache_config(
-        vllm_config, kv_cache_config
-    )
-    return int(max_concurrency * max_model_len), max_concurrency
-
-
-def _kv_cache_device_name(vllm_config: VllmConfig) -> str:
-    device_type = vllm_config.device_config.device_type
-    return "GPU" if device_type == "cuda" else device_type.upper()
-
-
-def update_kv_cache_capacity(
-    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
-) -> None:
-    """Store and log the resolved KV cache capacity."""
-    num_tokens, max_concurrency = get_kv_cache_capacity(vllm_config, kv_cache_config)
-    vllm_config.cache_config.kv_cache_size_tokens = num_tokens
-    vllm_config.cache_config.kv_cache_max_concurrency = max_concurrency
-    max_model_len = vllm_config.model_config.max_model_len
-    pools = _kv_cache_device_name(vllm_config)
-    if vllm_config.attention_config.hisparse_config is not None:
-        pools += " + host"
-    logger.info_once(
-        "%s KV cache size: %s tokens, "
-        "Maximum concurrency for %s tokens per request: %.2fx",
-        pools,
-        f"{num_tokens:,}",
-        f"{max_model_len:,}",
-        max_concurrency,
-    )
-
-
-class BlockHashListWithBlockSize:
-    """Convert block-hash granularity from `hash_block_size` to `target_block_size`.
-    Used when KV cache groups have different block sizes: `hash_block_size`
-    is the size used to compute the original `block_hashes`; `target_block_size`
-    is the group's actual block size.
-
-    Currently, only scaling up by an integer factor is supported (i.e.,
-    `target_block_size` is a multiple of `hash_block_size`). Conversion is
-    performed lazily on access for efficiency. Each `hash_block_size` hash is
-    already chained over its entire prefix, so the hash at the last
-    `hash_block_size` boundary of a `target_block_size` block uniquely
-    fingerprints that block's prefix; we use it directly.
-
-    Example (`hash_block_size` = 16, `target_block_size` = 32):
-    the second 16-size hash already covers tokens 0-31, so it is the 32-size
-    hash:
-
-    Block hashes with block_size 16:
-    | Token Range | 0-15 | 16-31 | 32-47 | 48-63 |
-    |-------------|------|-------|-------|-------|
-    | Hash        | A    | B     | C     | D     |
-
-    Block hashes with block_size 32:
-    | Token Range | 0-31 | 32-63 |
-    |-------------|------|-------|
-    | Hash        | B    | D     |
+def hash_request_tokens(hash_function: Any, block_size: int,
+                        request: Request) -> list[BlockHashType]:
+    """Computes hash values of a chain of blocks given a sequence of
+    token IDs. The hash value is used for prefix caching.
 
     Args:
-        block_hashes: Block hashes to convert, computed at `hash_block_size`.
-        hash_block_size: Block size at which `block_hashes` were computed.
-        target_block_size: Desired block size; must be a multiple of `hash_block_size`.
+        block_size: The size of each block.
+        request: The request object.
 
+    Returns:
+        The list of computed hash values.
+    """
+    token_ids = request.all_token_ids
+
+    req_need_extra_keys = need_extra_keys(request)
+    req_extra_keys = None
+    curr_mm_idx = 0
+
+    ret = []
+    parent_block_hash_value = None
+    for start in range(0, len(token_ids), block_size):
+        end = start + block_size
+        block_token_ids = token_ids[start:end]
+        # Do not hash the block if it is not full.
+        if len(block_token_ids) < block_size:
+            break
+
+        if req_need_extra_keys:
+            # MM and LoRA requests need extra keys for block-hash computation.
+            req_extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
+                request, start, end, curr_mm_idx)
+
+        block_hash = hash_block_tokens(hash_function, parent_block_hash_value,
+                                       block_token_ids, req_extra_keys)
+        ret.append(block_hash)
+        parent_block_hash_value = block_hash.hash_value
+    return ret
+
+
+def estimate_max_model_len(vllm_config: VllmConfig,
+                           kv_cache_spec: dict[str, KVCacheSpec],
+                           available_memory: int) -> int:
+    """
+    Estimates the maximum model length that can fit in the available memory
+    using binary search.
+
+    Args:
+        vllm_config: The global VllmConfig
+        kv_cache_spec: The kv cache spec of each attention layer in the model
+        available_memory: Memory available for KV cache in bytes.
+
+    Returns:
+        The estimated maximum model length that can fit in the available memory.
     """
 
-    def __init__(
-        self,
-        block_hashes: list[BlockHash],
-        hash_block_size: int,
-        target_block_size: int,
-    ):
-        self.block_hashes = block_hashes
-        assert target_block_size % hash_block_size == 0
-        self.scale_factor = target_block_size // hash_block_size
+    # Define a function to check if a given model length fits in memory
+    def fits_in_memory(model_len: int) -> bool:
+        # Modify the max_model_len for this calculation
+        vllm_config.model_config.max_model_len = model_len
+        # Calculate memory needed for the given model length
+        memory_needed = sum(
+            (layer_spec.max_memory_usage_bytes(vllm_config)
+             for layer_spec in kv_cache_spec.values()),
+            start=0,
+        )
+        return memory_needed <= available_memory
 
-    def __len__(self) -> int:
-        return len(self.block_hashes) // self.scale_factor
+    # Binary search for the maximum model length
+    current_max = vllm_config.model_config.max_model_len
+    left, right = 1, current_max
 
-    @overload
-    def __getitem__(self, idx: int) -> BlockHash: ...
+    # If even the smallest model length doesn't fit, return 0
+    if not fits_in_memory(left):
+        return 0
 
-    @overload
-    def __getitem__(self, idx: slice) -> list[BlockHash]: ...
-
-    def __getitem__(self, idx):
-        if isinstance(idx, int):
-            return self._get_value_at(idx)
-
-        if isinstance(idx, slice):
-            start, stop, step = idx.indices(len(self))
-            return [self._get_value_at(i) for i in range(start, stop, step)]
-
-        raise TypeError(f"Invalid index type: {type(idx)!r}")
-
-    def __iter__(self) -> Iterator[BlockHash]:
-        for i in range(len(self)):
-            yield self._get_value_at(i)
-
-    def _get_value_at(self, idx: int) -> BlockHash:
-        # The last hash_block_size hash within the target block already chains
-        # over the whole prefix, so it is the target block's hash.
-        return self.block_hashes[(idx + 1) * self.scale_factor - 1]
+    # Binary search for the maximum model length that fits
+    result = 1
+    while left <= right:
+        mid = (left + right) // 2
+        if fits_in_memory(mid):
+            result = mid
+            left = mid + 1
+        else:
+            right = mid - 1
+    return result
 
 
-BlockHashList = list[BlockHash] | BlockHashListWithBlockSize
-
-
-def resolve_block_hashes(
-    block_hashes: BlockHashList,
-    hash_block_size: int,
-    block_size: int,
-    *,
-    supports_fine_grained_hash_lookup: bool = False,
-    alignment_tokens: int | None = None,
-) -> BlockHashList:
-    """Resolve the block-hash view at `block_size`.
-
-    When `block_size` equals `hash_block_size`, reuse the precomputed block
-    hashes directly; otherwise view them at `block_size` granularity.
-    Fine-grained lookup keeps the original hashes for partial cache hits.
+def check_enough_kv_cache_memory(vllm_config: VllmConfig,
+                                 kv_cache_spec: dict[str, KVCacheSpec],
+                                 available_memory: int):
     """
-    if block_size == hash_block_size:
-        return block_hashes
-    if isinstance(block_hashes, BlockHashListWithBlockSize):
-        # Already a block-size view
-        assert block_hashes.scale_factor == block_size // hash_block_size
-        return block_hashes
-    # Fine-grained partial hits keep the raw hashes. The caller passes
-    # alignment_tokens = hash_block_size to enable them, else >= block_size.
-    if (
-        supports_fine_grained_hash_lookup
-        and alignment_tokens is not None
-        and alignment_tokens < block_size
-        and block_size % alignment_tokens == 0
-    ):
-        return block_hashes
-    assert block_size % hash_block_size == 0
-    return BlockHashListWithBlockSize(block_hashes, hash_block_size, block_size)
+    Checks whether `available_memory` is enough for the KV cache to hold at
+    least one request with the model's max_model_len.
+
+    Args:
+        vllm_config: The global VllmConfig
+        kv_cache_spec: The kv cache spec of each attention layer in the model
+        available_memory: Memory available for KV cache in bytes.
+
+    Raises:
+        ValueError: If there is not enough memory available for the KV cache.
+    """
+
+    if available_memory <= 0:
+        raise ValueError("No available memory for the cache blocks. "
+                         "Try increasing `gpu_memory_utilization` when "
+                         "initializing the engine.")
+
+    max_model_len = vllm_config.model_config.max_model_len
+    needed_memory = 0
+    for layer_spec in kv_cache_spec.values():
+        needed_memory += layer_spec.max_memory_usage_bytes(vllm_config)
+
+    if needed_memory > available_memory:
+        # Estimate the maximum model length that can fit in the available memory
+        estimated_max_len = estimate_max_model_len(vllm_config, kv_cache_spec,
+                                                   available_memory)
+        estimated_msg = ""
+        if estimated_max_len > 0:
+            estimated_msg = " Based on the available memory,"
+            f" the estimated maximum model length is {estimated_max_len}."
+
+        raise ValueError(
+            f"To serve at least one request with the models's max seq len "
+            f"({max_model_len}), ({needed_memory/GiB_bytes:.2f} GiB KV "
+            f"cache is needed, which is larger than the available KV cache "
+            f"memory ({available_memory/GiB_bytes:.2f} GiB)."
+            f"{estimated_msg} "
+            f" Try increasing `gpu_memory_utilization` or decreasing "
+            f"`max_model_len` when initializing the engine.")
+
+
+def create_kv_cache_group_specs(
+        kv_cache_spec: dict[str, KVCacheSpec],
+        grouped_layer_names: list[list[str]]) -> list[KVCacheGroupSpec]:
+    """
+     Create KVCacheGroupSpec object for each kv cache group layer.
+     The layers in the same group should share the same
+     KVCacheSpec.
+
+     Args:
+         kv_cache_spec:
+             A mapping from each layer name to its corresponding KVCacheSpec.
+         grouped_layer_names:
+             A list of kv cache groups, where each element is a list of layer
+             names that belong to the same group and should share the same
+             KVCacheSpec.
+     Returns:
+         A list of KVCacheGroupSpec objects, one for each group.
+     """
+    kv_cache_groups = []
+    for layer_names_one_group in grouped_layer_names:
+        layer_spec = kv_cache_spec[layer_names_one_group[0]]
+        assert all(
+            kv_cache_spec[layer_name] == layer_spec
+            for layer_name in layer_names_one_group[1:]), (
+                "All layers in the same KV cache group must share the same "
+                "KVCacheSpec.")
+        kv_cache_groups.append(
+            KVCacheGroupSpec(layer_names_one_group, layer_spec))
+    return kv_cache_groups
+
+
+def is_kv_cache_type_uniform(kv_cache_spec: dict[str, KVCacheSpec]) -> bool:
+    """
+    Whether all layers in the given KVCacheSpec have the same type of KV cache.
+
+    Args:
+        kv_cache_spec: The kv cache spec of each attention layer in the model
+
+    Returns:
+        True if all layers have the same type, False otherwise.
+    """
+
+    layer_keys = set(layer.type_id for layer in kv_cache_spec.values())
+    return len(layer_keys) == 1
+
+
+def _get_kv_cache_config_uniform_type(vllm_config: VllmConfig,
+                                      kv_cache_spec: dict[str, KVCacheSpec],
+                                      available_memory: int) -> KVCacheConfig:
+    """
+    Generates the KV cache configuration for a model with one type of KV cache.
+    Divide the available memory equally among all layers.
+
+    Args:
+        vllm_config: The global VllmConfig
+        kv_cache_spec: The kv cache spec of each attention layer in the model
+        available_memory: Memory available for KV cache in bytes.
+
+    Returns:
+        The generated KVCacheConfig
+    """
+
+    page_sizes = {layer.page_size_bytes for layer in kv_cache_spec.values()}
+    assert len(page_sizes) == 1
+    page_size = page_sizes.pop()
+
+    num_blocks = int(available_memory // page_size // len(kv_cache_spec))
+    num_blocks = max(num_blocks, 0)
+
+    if vllm_config.cache_config.num_gpu_blocks_override is not None:
+        num_gpu_blocks_override = \
+            vllm_config.cache_config.num_gpu_blocks_override
+        logger.info(
+            "Overriding num_gpu_blocks=%d with "
+            "num_gpu_blocks_override=%d", num_blocks, num_gpu_blocks_override)
+        num_blocks = num_gpu_blocks_override
+
+    num_tokens = num_blocks * vllm_config.cache_config.block_size
+    num_tokens_str = f"{num_tokens:,}"
+    logger.info("GPU KV cache size: %s tokens", num_tokens_str)
+    max_model_len_str = f"{vllm_config.model_config.max_model_len:,}"
+    max_concurrency = num_tokens / vllm_config.model_config.max_model_len
+    logger.info("Maximum concurrency for %s tokens per request: %.2fx",
+                max_model_len_str, max_concurrency)
+
+    per_layer_size = page_size * num_blocks
+    # All layers have the same KV cache spec, so we create one kv cache group
+    # for all layers.
+    grouped_layer_names = [list(kv_cache_spec.keys())]
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        tensors={
+            layer_name: KVCacheTensor(size=per_layer_size)
+            for layer_name in kv_cache_spec
+        },
+        kv_cache_groups=create_kv_cache_group_specs(kv_cache_spec,
+                                                    grouped_layer_names),
+    )
+    return kv_cache_config
+
+
+def _get_kv_cache_config_hybrid_type(vllm_config: VllmConfig,
+                                     kv_cache_spec: dict[str, KVCacheSpec],
+                                     available_memory: int) -> KVCacheConfig:
+    """
+    Backport: Generates the KV cache configuration for a hybrid model with
+    more than one type of KV cache (e.g., Qwen3.5's mix of full attention and
+    GDN/mamba linear-attention layers).
+
+    Layers are grouped by their spec `type_id`. Each group gets its own page
+    size, and the available memory is split evenly among the groups. Within a
+    group, memory is divided equally among the layers (same as the uniform
+    path), so every layer of a group can hold `num_blocks` pages.
+
+    Mamba/linear-attention state is a fixed per-request allocation: its group
+    only needs enough blocks to back one request's state slots
+    (`max_memory_usage_bytes // page_size_bytes`, which accounts for the
+    mamba_cache_mode), so the remaining memory goes to the paged attention
+    groups.
+
+    Args:
+        vllm_config: The global VllmConfig
+        kv_cache_spec: The kv cache spec of each attention layer in the model
+        available_memory: Memory available for KV cache in bytes.
+
+    Returns:
+        The generated KVCacheConfig with one group per distinct KV cache type.
+    """
+    # Group layers by their KV cache type_id, preserving first-seen order.
+    grouped_layer_names: list[list[str]] = []
+    spec_by_type: dict[str, KVCacheSpec] = {}
+    group_index_by_type: dict[str, int] = {}
+    for layer_name, spec in kv_cache_spec.items():
+        type_id = spec.type_id
+        if type_id not in spec_by_type:
+            spec_by_type[type_id] = spec
+            group_index_by_type[type_id] = len(grouped_layer_names)
+            grouped_layer_names.append([layer_name])
+        else:
+            grouped_layer_names[group_index_by_type[type_id]].append(
+                layer_name)
+
+    num_groups = len(grouped_layer_names)
+    assert num_groups > 1, "Hybrid config should only be used for >1 groups"
+
+    # Fixed per-request state blocks needed by each mamba-like group. Mamba
+    # state is not paged across tokens: one request holds a fixed number of
+    # state slots (see MambaSpec.max_memory_usage_bytes).
+    mamba_blocks_per_req: dict[str, int] = {}
+    for type_id, spec in spec_by_type.items():
+        if isinstance(spec, MambaSpec):
+            mamba_blocks_per_req[type_id] = max(
+                1, cdiv(spec.max_memory_usage_bytes(vllm_config),
+                        spec.page_size_bytes))
+
+    # Split the available memory evenly among the groups. Groups whose fixed
+    # per-request footprint is smaller than their share use only what they
+    # need and give the remainder back to the paged attention groups.
+    per_group_memory = available_memory // num_groups
+    group_num_blocks: dict[str, int] = {}
+    leftover_memory = 0
+    for type_id in spec_by_type:
+        spec = spec_by_type[type_id]
+        num_layers_in_group = sum(
+            1 for layer_name in kv_cache_spec
+            if kv_cache_spec[layer_name].type_id == type_id)
+        page_size = spec.page_size_bytes
+        max_blocks = int(per_group_memory // page_size // num_layers_in_group)
+        if type_id in mamba_blocks_per_req:
+            # Fixed state allocation: only need enough blocks to back one
+            # request's state slots.
+            needed = mamba_blocks_per_req[type_id]
+            num_blocks = min(max_blocks, needed)
+            leftover_memory += (max_blocks - num_blocks) * page_size \
+                * num_layers_in_group
+        else:
+            num_blocks = max_blocks
+        group_num_blocks[type_id] = max(num_blocks, 0)
+
+    # Give the leftover memory from under-used mamba groups to the paged
+    # attention groups (evenly, respecting their page sizes).
+    attn_type_ids = [
+        t for t in spec_by_type if t not in mamba_blocks_per_req
+    ]
+    if attn_type_ids and leftover_memory > 0:
+        extra_per_group = leftover_memory // len(attn_type_ids)
+        for type_id in attn_type_ids:
+            spec = spec_by_type[type_id]
+            num_layers_in_group = sum(
+                1 for layer_name in kv_cache_spec
+                if kv_cache_spec[layer_name].type_id == type_id)
+            extra_blocks = int(extra_per_group // spec.page_size_bytes //
+                               num_layers_in_group)
+            group_num_blocks[type_id] += extra_blocks
+
+    # Backport: the config-wide num_blocks sizes the shared paged BlockPool and
+    # the scheduler's block table. Only PAGED (attention) groups draw from that
+    # pool; mamba/GDN state is a fixed per-request allocation sized by its own
+    # tensor (see initialize_kv_cache MambaSpec branch) and does not consume
+    # paged blocks. So num_blocks must come from the attention group(s), NOT the
+    # min across all groups (a 1-block mamba group would otherwise starve the
+    # pool to a single block). Use the minimum among paged groups so every
+    # attention layer's tensor holds at least that many pages.
+    paged_blocks = [group_num_blocks[t] for t in attn_type_ids] or \
+        list(group_num_blocks.values())
+    num_blocks = min(paged_blocks)
+    logger.info("Hybrid KV cache: attn_type_ids=%s, group_num_blocks=%s, "
+                "paged_blocks=%s, num_blocks=%d",
+                attn_type_ids, dict(group_num_blocks), paged_blocks, num_blocks)
+    if vllm_config.cache_config.num_gpu_blocks_override is not None:
+        num_gpu_blocks_override = \
+            vllm_config.cache_config.num_gpu_blocks_override
+        logger.info(
+            "Overriding num_gpu_blocks=%d with "
+            "num_gpu_blocks_override=%d", num_blocks, num_gpu_blocks_override)
+        num_blocks = num_gpu_blocks_override
+
+    block_size = vllm_config.cache_config.block_size
+    num_tokens = num_blocks * block_size
+    logger.info("GPU KV cache size: %s tokens (%d groups)", f"{num_tokens:,}",
+                num_groups)
+    for type_id, spec in spec_by_type.items():
+        logger.info(
+            "KV cache group %s: %d layers, %d blocks/group, page_size=%d bytes",
+            type_id, sum(1 for s in kv_cache_spec.values()
+                         if s.type_id == type_id), group_num_blocks[type_id],
+            spec.page_size_bytes)
+
+    # Build the tensors dict: each layer gets its group's num_blocks pages.
+    tensors: dict[str, KVCacheTensor] = {}
+    for layer_name, spec in kv_cache_spec.items():
+        per_layer_size = spec.page_size_bytes * group_num_blocks[spec.type_id]
+        tensors[layer_name] = KVCacheTensor(size=per_layer_size)
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        tensors=tensors,
+        kv_cache_groups=create_kv_cache_group_specs(kv_cache_spec,
+                                                    grouped_layer_names),
+    )
+    return kv_cache_config
+
+
+def unify_hybrid_kv_cache_specs(kv_cache_spec: dict[str, KVCacheSpec]):
+    """
+    Only models with one type of KV cache are supported yet. This function tries
+    to convert the KV cache specs to one type if the model is a hybrid model 
+    with multiple type of KV cache. It will convert all SlidingWindowSpec to
+    FullAttentionSpec if both types are present.
+    
+    Args:
+        kv_cache_spec: The kv cache spec of each attention layer in the model
+    """
+
+    has_full_attention = any(
+        isinstance(spec, FullAttentionSpec) for spec in kv_cache_spec.values())
+    has_sliding_window = any(
+        isinstance(spec, SlidingWindowSpec) for spec in kv_cache_spec.values())
+    if has_full_attention and has_sliding_window:
+        for layer_name, spec in kv_cache_spec.items():
+            if isinstance(spec, SlidingWindowSpec):
+                kv_cache_spec[layer_name] = FullAttentionSpec(
+                    block_size=spec.block_size,
+                    num_kv_heads=spec.num_kv_heads,
+                    head_size=spec.head_size,
+                    dtype=spec.dtype,
+                    use_mla=spec.use_mla,
+                )
+
+
+def get_kv_cache_config(vllm_config: VllmConfig,
+                        kv_cache_spec: dict[str, KVCacheSpec],
+                        available_memory: int) -> KVCacheConfig:
+    """
+    Generates the KV cache configuration for a model.
+
+    Backport: supports hybrid models with more than one type of KV cache
+    (e.g., Qwen3.5's mix of full attention and GDN/mamba layers) by grouping
+    layers by their spec type_id into multiple KV cache groups.
+
+    Args:
+        vllm_config: The global VllmConfig
+        kv_cache_spec: The kv cache spec of each attention layer in the model
+        available_memory: Memory available for KV cache in bytes.
+
+    Returns:
+        The generated KVCacheConfigs
+    """
+    check_enough_kv_cache_memory(vllm_config, kv_cache_spec, available_memory)
+    unify_hybrid_kv_cache_specs(kv_cache_spec)
+    if is_kv_cache_type_uniform(kv_cache_spec):
+        # KV cache of all layers are the same, which is true for
+        # most models. Allocate the same amount of memory for
+        # each layer.
+        return _get_kv_cache_config_uniform_type(vllm_config, kv_cache_spec,
+                                                 available_memory)
+
+    # Backport: hybrid model with multiple KV cache types (e.g., Qwen3.5's
+    # full attention + GDN/mamba layers). Group layers by type_id and build a
+    # multi-group KVCacheConfig.
+    return _get_kv_cache_config_hybrid_type(vllm_config, kv_cache_spec,
+                                            available_memory)
+
+
+def unify_kv_cache_configs(kv_cache_configs: list[KVCacheConfig]):
+    """
+    Make the KV cache configurations for each worker consistent, so that all
+    workers can be controlled by the same KVCacheManager.
+    This function verifies that the layer group of each worker are the same,
+    and changes the num_blocks of each worker to the smallest among all workers.
+
+    Args:
+        kv_cache_configs: The KV cache configurations for each worker. Will be
+            in-place modified to make them consistent.
+    """
+
+    # Sort the kv cache groups by the type_id of their KV cache spec.
+    # This can avoid the inconsistency caused by the order of groups.
+    for kv_cache_config in kv_cache_configs:
+        kv_cache_config.kv_cache_groups.sort(
+            key=lambda x: x.kv_cache_spec.type_id)
+
+    # Verify that the groups of each rank are the same.
+    for kv_cache_config in kv_cache_configs[1:]:
+        for group_rank_0, group_rank_i in zip(
+                kv_cache_configs[0].kv_cache_groups,
+                kv_cache_config.kv_cache_groups):
+            assert group_rank_0.kv_cache_spec == group_rank_i.kv_cache_spec
+
+    # Change the num_blocks of each rank to the smallest among all ranks. We
+    # do not need to shrink the tensor size because it is valid to only use the
+    # first `num_blocks` blocks of the tensor.
+    min_num_blocks = min(kv_cache_config.num_blocks
+                         for kv_cache_config in kv_cache_configs)
+    for kv_cache_config in kv_cache_configs:
+        kv_cache_config.num_blocks = min_num_blocks
+
+    return kv_cache_configs

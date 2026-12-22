@@ -1,5 +1,3 @@
-include("${CMAKE_CURRENT_LIST_DIR}/cuda_archs.cmake")
-
 #
 # Attempt to find the python package that uses the same python executable as
 # `EXECUTABLE` and is one of the `SUPPORTED_VERSIONS`.
@@ -49,17 +47,12 @@ macro (append_cmake_prefix_path PKG EXPR)
   list(APPEND CMAKE_PREFIX_PATH ${_PREFIX_PATH})
 endmacro()
 
-# Resolve hipified output paths for `NAME` into `OUT_SRCS` and register the
-# `.cu` sources with the shared `hipify_all` target. Per-extension hipify
-# targets are unsafe to run in parallel against a shared csrc/ output dir, so
-# accumulation here is paired with a single finalize step.
+#
+# Add a target named `hipify${NAME}` that runs the hipify preprocessor on a set
+# of CUDA source files. The names of the corresponding "hipified" sources are
+# stored in `OUT_SRCS`.
+#
 function (hipify_sources_target OUT_SRCS NAME ORIG_SRCS)
-  if (TARGET hipify_all)
-    message(FATAL_ERROR
-      "hipify_sources_target(${NAME}) called after vllm_finalize_hipify_target. "
-      "Add the new HIP extension before the finalizer call in CMakeLists.txt.")
-  endif()
-
   #
   # Split into C++ and non-C++ (i.e. CUDA) sources.
   #
@@ -80,50 +73,17 @@ function (hipify_sources_target OUT_SRCS NAME ORIG_SRCS)
     list(APPEND HIP_SRCS "${CMAKE_CURRENT_BINARY_DIR}/${SRC}")
   endforeach()
 
-  set_property(GLOBAL APPEND PROPERTY VLLM_HIPIFY_ALL_SRCS ${SRCS})
-  set_property(GLOBAL APPEND PROPERTY VLLM_HIPIFY_ALL_BYPRODUCTS ${HIP_SRCS})
-
-  # Chain hipify targets so they run sequentially. Parallel hipify
-  # invocations race on shutil.copytree, overwriting .hip files
-  # produced by another target back to .cu originals.
-  if (DEFINED _VLLM_LAST_HIPIFY_TARGET)
-    add_dependencies(hipify${NAME} ${_VLLM_LAST_HIPIFY_TARGET})
-  endif()
-  set(_VLLM_LAST_HIPIFY_TARGET "hipify${NAME}" PARENT_SCOPE)
+  set(CSRC_BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/csrc)
+  add_custom_target(
+    hipify${NAME}
+    COMMAND ${CMAKE_SOURCE_DIR}/cmake/hipify.py -p ${CMAKE_SOURCE_DIR}/csrc -o ${CSRC_BUILD_DIR} ${SRCS}
+    DEPENDS ${CMAKE_SOURCE_DIR}/cmake/hipify.py ${SRCS}
+    BYPRODUCTS ${HIP_SRCS}
+    COMMENT "Running hipify on ${NAME} extension source files.")
 
   # Swap out original extension sources with hipified sources.
   list(APPEND HIP_SRCS ${CXX_SRCS})
   set(${OUT_SRCS} ${HIP_SRCS} PARENT_SCOPE)
-endfunction()
-
-# Define the single shared `hipify_all` custom target that runs hipify once
-# on the union of every HIP extension's sources. Call after the last HIP
-# `define_extension_target`.
-function (vllm_finalize_hipify_target)
-  if (TARGET hipify_all)
-    return()
-  endif()
-
-  get_property(ALL_SRCS GLOBAL PROPERTY VLLM_HIPIFY_ALL_SRCS)
-  get_property(ALL_BYPRODUCTS GLOBAL PROPERTY VLLM_HIPIFY_ALL_BYPRODUCTS)
-
-  if (NOT ALL_SRCS)
-    return()
-  endif()
-
-  list(REMOVE_DUPLICATES ALL_SRCS)
-  list(REMOVE_DUPLICATES ALL_BYPRODUCTS)
-
-  set(CSRC_BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/csrc)
-  set(HIPIFY_MANIFEST ${CMAKE_CURRENT_BINARY_DIR}/hipify-source-map.json)
-  add_custom_target(
-    hipify_all
-    COMMAND ${Python_EXECUTABLE} ${CMAKE_SOURCE_DIR}/cmake/hipify.py -p ${CMAKE_SOURCE_DIR}/csrc -o ${CSRC_BUILD_DIR} --manifest ${HIPIFY_MANIFEST} ${ALL_SRCS}
-    DEPENDS ${CMAKE_SOURCE_DIR}/cmake/hipify.py ${ALL_SRCS}
-    BYPRODUCTS ${ALL_BYPRODUCTS} ${HIPIFY_MANIFEST}
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    VERBATIM
-    COMMENT "Running hipify on all extension source files.")
 endfunction()
 
 #
@@ -138,12 +98,16 @@ function (get_torch_gpu_compiler_flags OUT_GPU_FLAGS GPU_LANG)
       "from torch.utils.cpp_extension import COMMON_NVCC_FLAGS; print(';'.join(COMMON_NVCC_FLAGS))"
       "Failed to determine torch nvcc compiler flags")
 
-    list(APPEND GPU_FLAGS "-DENABLE_FP8")
-    list(REMOVE_ITEM GPU_FLAGS
-      "-D__CUDA_NO_HALF_OPERATORS__"
-      "-D__CUDA_NO_HALF_CONVERSIONS__"
-      "-D__CUDA_NO_BFLOAT16_CONVERSIONS__"
-      "-D__CUDA_NO_HALF2_OPERATORS__")
+    if (CUDA_VERSION VERSION_GREATER_EQUAL 11.8)
+      list(APPEND GPU_FLAGS "-DENABLE_FP8")
+    endif()
+    if (CUDA_VERSION VERSION_GREATER_EQUAL 12.0)
+      list(REMOVE_ITEM GPU_FLAGS
+        "-D__CUDA_NO_HALF_OPERATORS__"
+        "-D__CUDA_NO_HALF_CONVERSIONS__"
+        "-D__CUDA_NO_BFLOAT16_CONVERSIONS__"
+        "-D__CUDA_NO_HALF2_OPERATORS__")
+    endif()
 
   elseif(${GPU_LANG} STREQUAL "HIP")
     #
@@ -158,61 +122,15 @@ function (get_torch_gpu_compiler_flags OUT_GPU_FLAGS GPU_LANG)
       "-DENABLE_FP8"
       "-U__HIP_NO_HALF_CONVERSIONS__"
       "-U__HIP_NO_HALF_OPERATORS__"
-      "-Werror=unused-variable"
       "-fno-gpu-rdc")
 
   endif()
   set(${OUT_GPU_FLAGS} ${GPU_FLAGS} PARENT_SCOPE)
 endfunction()
 
-# Find libgomp that gets shipped with PyTorch wheel and create a shim dir with:
-#   libgomp.so    -> libgomp-<hash>.so...
-#   libgomp.so.1  -> libgomp-<hash>.so...
-# OUTPUT: TORCH_GOMP_SHIM_DIR  ("" if not found)
-function(vllm_prepare_torch_gomp_shim TORCH_GOMP_SHIM_DIR)
-  set(${TORCH_GOMP_SHIM_DIR} "" PARENT_SCOPE)
-
-  # Use run_python to locate vendored libgomp; never throw on failure.
-  run_python(_VLLM_TORCH_GOMP_PATH
-    "
-import os, glob
-import torch
-torch_pkg = os.path.dirname(torch.__file__)
-site_root = os.path.dirname(torch_pkg)
-
-# Search both torch.libs and torch/lib
-roots = [os.path.join(site_root, 'torch.libs'), os.path.join(torch_pkg, 'lib')]
-candidates = []
-for root in roots:
-    if not os.path.isdir(root):
-        continue
-    candidates.extend(glob.glob(os.path.join(root, 'libgomp*.so*')))
-
-print(candidates[0] if candidates else '')
-"
-    "failed to probe for libgomp")
-
-  if(_VLLM_TORCH_GOMP_PATH STREQUAL "" OR NOT EXISTS "${_VLLM_TORCH_GOMP_PATH}")
-    return()
-  endif()
-
-  # Create shim under the build tree
-  set(_shim "${CMAKE_BINARY_DIR}/gomp_shim")
-  file(MAKE_DIRECTORY "${_shim}")
-
-  execute_process(COMMAND ${CMAKE_COMMAND} -E rm -f "${_shim}/libgomp.so")
-  execute_process(COMMAND ${CMAKE_COMMAND} -E rm -f "${_shim}/libgomp.so.1")
-  execute_process(COMMAND ${CMAKE_COMMAND} -E create_symlink "${_VLLM_TORCH_GOMP_PATH}" "${_shim}/libgomp.so")
-  execute_process(COMMAND ${CMAKE_COMMAND} -E create_symlink "${_VLLM_TORCH_GOMP_PATH}" "${_shim}/libgomp.so.1")
-
-  set(${TORCH_GOMP_SHIM_DIR} "${_shim}" PARENT_SCOPE)
-endfunction()
-
 # Macro for converting a `gencode` version number to a cmake version number.
-# Preserves architecture-specific suffixes (a/f) needed for correct
-# __CUDA_ARCH_FAMILY_SPECIFIC__ definition. E.g. "121a" -> "12.1a".
 macro(string_to_ver OUT_VER IN_STR)
-  string(REGEX REPLACE "\([0-9]+\)\([0-9][af]?\)" "\\1.\\2" ${OUT_VER} ${IN_STR})
+  string(REGEX REPLACE "\([0-9]+\)\([0-9]\)" "\\1.\\2" ${OUT_VER} ${IN_STR})
 endmacro()
 
 #
@@ -221,11 +139,11 @@ endmacro()
 #
 # Example:
 #   CMAKE_CUDA_FLAGS="-Wall -gencode arch=compute_70,code=sm_70 -gencode arch=compute_75,code=sm_75"
-#   clear_cuda_gencode_flags(CUDA_ARCH_FLAGS)
+#   clear_cuda_arches(CUDA_ARCH_FLAGS)
 #   CUDA_ARCH_FLAGS="-gencode arch=compute_70,code=sm_70;-gencode arch=compute_75,code=sm_75"
 #   CMAKE_CUDA_FLAGS="-Wall"
 #
-macro(clear_cuda_gencode_flags CUDA_ARCH_FLAGS)
+macro(clear_cuda_arches CUDA_ARCH_FLAGS)
     # Extract all `-gencode` flags from `CMAKE_CUDA_FLAGS`
     string(REGEX MATCHALL "-gencode arch=[^ ]+" CUDA_ARCH_FLAGS
       ${CMAKE_CUDA_FLAGS})
@@ -237,40 +155,19 @@ macro(clear_cuda_gencode_flags CUDA_ARCH_FLAGS)
 endmacro()
 
 #
-# Warn when a caller requested PTX code generation through global CUDA arch
-# flags. vLLM removes those flags and reapplies per-source gencode flags, so the
-# user's global PTX request will not be preserved.
-#
-function(warn_if_ptx_arch_requested CUDA_ARCH_FLAGS)
-  foreach(_ARCH_FLAG ${CUDA_ARCH_FLAGS})
-    if(_ARCH_FLAG MATCHES "code=.*compute_[0-9]+[af]?")
-      message(WARNING
-        "PTX code generation requested in CUDA architecture flags "
-        "(${_ARCH_FLAG}), but vLLM does not preserve global PTX requests "
-        "when normalizing per-source CUDA architectures. Remove '+PTX' from "
-        "TORCH_CUDA_ARCH_LIST or rely on vLLM's built-in per-kernel PTX "
-        "selection.")
-      return()
-    endif()
-  endforeach()
-endfunction()
-
-
-#
 # Extract unique CUDA architectures from a list of compute capabilities codes in 
 # the form `<major><minor>[<letter>]`, convert them to the form sort 
 # `<major>.<minor>`, dedupes them and then sorts them in ascending order and 
 # stores them in `OUT_ARCHES`.
 #
-# Prefer `code=sm_*`; fall back to `arch=compute_*` for PTX-only flags.
-# This handles mismatches such as `arch=compute_20,code=sm_121`.
+# Example:
+#   CUDA_ARCH_FLAGS="-gencode arch=compute_75,code=sm_75;...;-gencode arch=compute_90a,code=sm_90a" 
+#   extract_unique_cuda_archs_ascending(OUT_ARCHES CUDA_ARCH_FLAGS)
+#   OUT_ARCHES="7.5;...;9.0"
 function(extract_unique_cuda_archs_ascending OUT_ARCHES CUDA_ARCH_FLAGS)
   set(_CUDA_ARCHES)
   foreach(_ARCH ${CUDA_ARCH_FLAGS})
-    string(REGEX MATCH "code=sm_\([0-9]+[af]?\)" _COMPUTE ${_ARCH})
-    if (NOT _COMPUTE)
-      string(REGEX MATCH "arch=compute_\([0-9]+[af]?\)" _COMPUTE ${_ARCH})
-    endif()
+    string(REGEX MATCH "arch=compute_\([0-9]+a?\)" _COMPUTE ${_ARCH})
     if (_COMPUTE)
       set(_COMPUTE ${CMAKE_MATCH_1})
     endif()
@@ -312,103 +209,119 @@ macro(set_gencode_flag_for_srcs)
   message(DEBUG "Setting gencode flag for ${arg_SRCS}: ${_FLAG}")
 endmacro(set_gencode_flag_for_srcs)
 
-# Emit SASS for each target and PTX only for entries marked +PTX.
-function(set_gencode_flags_for_srcs)
-  cmake_parse_arguments(gen "" "" "SRCS;CUDA_ARCHS" ${ARGN})
-  foreach(_arch IN LISTS gen_CUDA_ARCHS)
-    _vllm_cuda_arch_parse("${_arch}" _version _suffix _ptx)
-    string(REPLACE "." "" _sm "${_version}${_suffix}")
+#
+# For a list of source files set the `-gencode` flags in the files specific 
+#  compile options (specifically for the CUDA language).
+#
+# arguments are:
+#  SRCS: list of source files
+#  CUDA_ARCHS: list of CUDA architectures in the form `<major>.<minor>[letter]`
+#  BUILD_PTX_FOR_ARCH: if set to true, then the PTX code will be built
+#    for architecture `BUILD_PTX_FOR_ARCH` if there is a CUDA_ARCH in CUDA_ARCHS 
+#    that is larger than BUILD_PTX_FOR_ARCH.
+#
+macro(set_gencode_flags_for_srcs)
+  set(options)
+  set(oneValueArgs BUILD_PTX_FOR_ARCH)
+  set(multiValueArgs SRCS CUDA_ARCHS)
+  cmake_parse_arguments(arg "${options}" "${oneValueArgs}"
+                        "${multiValueArgs}" ${ARGN} )
+
+  foreach(_ARCH ${arg_CUDA_ARCHS})
+    string(REPLACE "." "" _ARCH "${_ARCH}")
     set_gencode_flag_for_srcs(
-      SRCS ${gen_SRCS}
-      ARCH "compute_${_sm}"
-      CODE "sm_${_sm}")
-    if(_ptx)
+      SRCS ${arg_SRCS}
+      ARCH "compute_${_ARCH}"
+      CODE "sm_${_ARCH}")
+  endforeach()
+
+  if (${arg_BUILD_PTX_FOR_ARCH})
+    list(SORT arg_CUDA_ARCHS COMPARE NATURAL ORDER ASCENDING)
+    list(GET arg_CUDA_ARCHS -1 _HIGHEST_ARCH)
+    if (_HIGHEST_ARCH VERSION_GREATER_EQUAL ${arg_BUILD_PTX_FOR_ARCH})
+      string(REPLACE "." "" _PTX_ARCH "${arg_BUILD_PTX_FOR_ARCH}")
       set_gencode_flag_for_srcs(
-        SRCS ${gen_SRCS}
-        ARCH "compute_${_sm}"
-        CODE "compute_${_sm}")
+        SRCS ${arg_SRCS}
+        ARCH "compute_${_PTX_ARCH}"
+        CODE "compute_${_PTX_ARCH}")
+    endif()
+  endif()
+endmacro()
+
+#
+# For the given `SRC_CUDA_ARCHS` list of gencode versions in the form 
+#  `<major>.<minor>[letter]` compute the "loose intersection" with the 
+#  `TGT_CUDA_ARCHS` list of gencodes. 
+# The loose intersection is defined as:
+#   { max{ x \in tgt | x <= y } | y \in src, { x \in tgt | x <= y } != {} }
+#  where `<=` is the version comparison operator.
+# In other words, for each version in `TGT_CUDA_ARCHS` find the highest version
+#  in `SRC_CUDA_ARCHS` that is less or equal to the version in `TGT_CUDA_ARCHS`.
+# We have special handling for x.0a, if x.0a is in `SRC_CUDA_ARCHS` and x.0 is
+#  in `TGT_CUDA_ARCHS` then we should remove x.0a from `SRC_CUDA_ARCHS` and add
+#  x.0a to the result (and remove x.0 from TGT_CUDA_ARCHS). 
+# The result is stored in `OUT_CUDA_ARCHS`.
+#
+# Example:
+#   SRC_CUDA_ARCHS="7.5;8.0;8.6;9.0;9.0a"
+#   TGT_CUDA_ARCHS="8.0;8.9;9.0"
+#   cuda_archs_loose_intersection(OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_ARCHS)
+#   OUT_CUDA_ARCHS="8.0;8.6;9.0;9.0a"
+#
+function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_ARCHS)
+  list(REMOVE_DUPLICATES SRC_CUDA_ARCHS)
+  set(TGT_CUDA_ARCHS_ ${TGT_CUDA_ARCHS})
+
+  # if x.0a is in SRC_CUDA_ARCHS and x.0 is in CUDA_ARCHS then we should
+  # remove x.0a from SRC_CUDA_ARCHS and add x.0a to _CUDA_ARCHS
+  set(_CUDA_ARCHS)
+  if ("9.0a" IN_LIST SRC_CUDA_ARCHS)
+    list(REMOVE_ITEM SRC_CUDA_ARCHS "9.0a")
+    if ("9.0" IN_LIST TGT_CUDA_ARCHS_)
+      list(REMOVE_ITEM TGT_CUDA_ARCHS_ "9.0")
+      set(_CUDA_ARCHS "9.0a")
+    endif()
+  endif()
+
+  if ("10.0a" IN_LIST SRC_CUDA_ARCHS)
+    list(REMOVE_ITEM SRC_CUDA_ARCHS "10.0a")
+    if ("10.0" IN_LIST TGT_CUDA_ARCHS)
+      list(REMOVE_ITEM TGT_CUDA_ARCHS_ "10.0")
+      set(_CUDA_ARCHS "10.0a")
+    endif()
+  endif()
+
+  list(SORT SRC_CUDA_ARCHS COMPARE NATURAL ORDER ASCENDING)
+
+  # for each ARCH in TGT_CUDA_ARCHS find the highest arch in SRC_CUDA_ARCHS that
+  # is less or equal to ARCH (but has the same major version since SASS binary
+  # compatibility is only forward compatible within the same major version).
+  foreach(_ARCH ${TGT_CUDA_ARCHS_})
+    set(_TMP_ARCH)
+    # Extract the major version of the target arch
+    string(REGEX REPLACE "^([0-9]+)\\..*$" "\\1" TGT_ARCH_MAJOR "${_ARCH}")
+    foreach(_SRC_ARCH ${SRC_CUDA_ARCHS})
+      # Extract the major version of the source arch
+      string(REGEX REPLACE "^([0-9]+)\\..*$" "\\1" SRC_ARCH_MAJOR "${_SRC_ARCH}")
+      # Check major-version match AND version-less-or-equal
+      if (_SRC_ARCH VERSION_LESS_EQUAL _ARCH)
+        if (SRC_ARCH_MAJOR STREQUAL TGT_ARCH_MAJOR)
+          set(_TMP_ARCH "${_SRC_ARCH}")
+        endif()
+      else()
+        # If we hit a version greater than the target, we can break
+        break()
+      endif()
+    endforeach()
+
+    # If we found a matching _TMP_ARCH, append it to _CUDA_ARCHS
+    if (_TMP_ARCH)
+      list(APPEND _CUDA_ARCHS "${_TMP_ARCH}")
     endif()
   endforeach()
-endfunction()
 
-#
-# Add CUDA sources to an extension when the compiler and target architectures
-# support them. See cuda_archs.cmake for selection rules and examples.
-#
-# optional_cuda_sources(<name>
-#   ARCHS <archs>|ALL              - versioned targets or all build targets
-#   [PREFER_ARCHS <archs>]         - replace matching targets with these variants
-#   [EXTRA_ARCHS <archs>]          - add specializations within selected families
-#   SRCS <src>...                  - built for the selected archs
-#   [EXT <prefix>]                 - extension to add to (default
-#                                    VLLM_STABLE_EXT): SRCS go to <prefix>_SRC,
-#                                    DEFINES to <prefix>_DEFINES
-#   [DEFINES <def>...]             - extension compile definitions
-#   [COMPILE_OPTIONS <opt>...]     - extra CUDA compile options for SRCS
-#   [INCLUDE_DIRECTORIES <dir>...] - extra include directories for SRCS
-# )
-#
-function(optional_cuda_sources NAME)
-  cmake_parse_arguments(ocs "" "EXT"
-    "ARCHS;PREFER_ARCHS;EXTRA_ARCHS;SRCS;DEFINES;COMPILE_OPTIONS;INCLUDE_DIRECTORIES"
-    ${ARGN})
-  if(NOT ocs_ARCHS)
-    message(FATAL_ERROR "${NAME} requires ARCHS <targets> or ARCHS ALL")
-  endif()
-  if("ALL" IN_LIST ocs_ARCHS AND NOT ocs_ARCHS STREQUAL "ALL")
-    message(FATAL_ERROR "${NAME} cannot combine ARCHS ALL with explicit targets")
-  endif()
-  if(NOT ocs_EXT)
-    set(ocs_EXT VLLM_STABLE_EXT)
-  endif()
-  cuda_archs_for_sources(_archs "${CUDA_ARCHS}" "${ocs_ARCHS}"
-    "${ocs_PREFER_ARCHS}" "${ocs_EXTRA_ARCHS}")
-  if(NOT _archs)
-    message(STATUS "Not building ${NAME}: no supported archs for CUDA "
-                   "${CMAKE_CUDA_COMPILER_VERSION} in ${CUDA_ARCHS}")
-    return()
-  endif()
-  set_gencode_flags_for_srcs(SRCS "${ocs_SRCS}" CUDA_ARCHS "${_archs}")
-  if(ocs_COMPILE_OPTIONS)
-    set_property(SOURCE ${ocs_SRCS} APPEND PROPERTY COMPILE_OPTIONS
-      "$<$<COMPILE_LANGUAGE:CUDA>:${ocs_COMPILE_OPTIONS}>")
-  endif()
-  if(ocs_INCLUDE_DIRECTORIES)
-    set_property(SOURCE ${ocs_SRCS} APPEND PROPERTY INCLUDE_DIRECTORIES
-      ${ocs_INCLUDE_DIRECTORIES})
-  endif()
-  set(${ocs_EXT}_SRC ${${ocs_EXT}_SRC} ${ocs_SRCS} PARENT_SCOPE)
-  set(${ocs_EXT}_DEFINES ${${ocs_EXT}_DEFINES} ${ocs_DEFINES} PARENT_SCOPE)
-  message(STATUS "Building ${NAME} for archs: ${_archs}")
-endfunction()
-
-#
-# Run a Python kernel generator at configure time. It reruns only when the
-# script or its ARGS change; its output goes to <binary dir>/<name>_generation.log.
-#
-function(generate_cuda_sources NAME SCRIPT)
-  cmake_parse_arguments(gen "" "" "ARGS;PYTHONPATH" ${ARGN})
-  file(MD5 "${SCRIPT}" _hash)
-  set(_key "${_hash};${gen_ARGS}")
-  string(TOUPPER "${NAME}_GEN_KEY" _cache_var)
-  if("$CACHE{${_cache_var}}" STREQUAL "${_key}")
-    message(STATUS "${NAME} generation script has not changed, skipping generation.")
-    return()
-  endif()
-  set(_log "${CMAKE_CURRENT_BINARY_DIR}/${NAME}_generation.log")
-  list(APPEND gen_PYTHONPATH "$ENV{PYTHONPATH}")
-  list(JOIN gen_PYTHONPATH ":" _pythonpath)
-  execute_process(
-    COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${_pythonpath}"
-      ${Python_EXECUTABLE} "${SCRIPT}" ${gen_ARGS}
-    RESULT_VARIABLE _result
-    OUTPUT_FILE "${_log}"
-    ERROR_FILE "${_log}")
-  if(NOT _result EQUAL 0)
-    message(FATAL_ERROR "${NAME} generation failed (${_result}), see ${_log}")
-  endif()
-  set(${_cache_var} "${_key}" CACHE INTERNAL "")
-  message(STATUS "${NAME} generation completed successfully.")
+  list(REMOVE_DUPLICATES _CUDA_ARCHS)
+  set(${OUT_CUDA_ARCHS} ${_CUDA_ARCHS} PARENT_SCOPE)
 endfunction()
 
 #
@@ -457,20 +370,21 @@ macro(override_gpu_arches GPU_ARCHES GPU_LANG GPU_SUPPORTED_ARCHES)
 endmacro()
 
 #
-# Define a target named `MOD_NAME` for a single extension. The
+# Define a target named `GPU_MOD_NAME` for a single extension. The
 # arguments are:
 #
 # DESTINATION <dest>         - Module destination directory.
-# LANGUAGE <lang>            - The language for this module, e.g. CUDA, HIP,
-#                              CXX, etc.
+# LANGUAGE <lang>            - The GPU language for this module, e.g CUDA, HIP,
+#                              etc.
 # SOURCES <sources>          - List of source files relative to CMakeLists.txt
 #                              directory.
 #
 # Optional arguments:
 #
-# ARCHITECTURES <arches>     - A list of target architectures in cmake format.
-#                              For GPU, refer to CMAKE_CUDA_ARCHITECTURES and
-#                              CMAKE_HIP_ARCHITECTURES for more info.
+# ARCHITECTURES <arches>     - A list of target GPU architectures in cmake
+#                              format.
+#                              Refer `CMAKE_CUDA_ARCHITECTURES` documentation
+#                              and `CMAKE_HIP_ARCHITECTURES` for more info.
 #                              ARCHITECTURES will use cmake's defaults if
 #                              not provided.
 # COMPILE_FLAGS <flags>      - Extra compiler flags passed to NVCC/hip.
@@ -481,67 +395,60 @@ endmacro()
 #
 # Note: optimization level/debug info is set via cmake build type.
 #
-function (define_extension_target MOD_NAME)
+function (define_gpu_extension_target GPU_MOD_NAME)
   cmake_parse_arguments(PARSE_ARGV 1
-    ARG
+    GPU
     "WITH_SOABI"
     "DESTINATION;LANGUAGE;USE_SABI"
     "SOURCES;ARCHITECTURES;COMPILE_FLAGS;INCLUDE_DIRECTORIES;LIBRARIES")
 
   # Add hipify preprocessing step when building with HIP/ROCm.
-  if (ARG_LANGUAGE STREQUAL "HIP")
-    hipify_sources_target(ARG_SOURCES ${MOD_NAME} "${ARG_SOURCES}")
+  if (GPU_LANGUAGE STREQUAL "HIP")
+    hipify_sources_target(GPU_SOURCES ${GPU_MOD_NAME} "${GPU_SOURCES}")
   endif()
 
-  if (ARG_WITH_SOABI)
-    set(SOABI_KEYWORD WITH_SOABI)
+  if (GPU_WITH_SOABI)
+    set(GPU_WITH_SOABI WITH_SOABI)
   else()
-    set(SOABI_KEYWORD "")
+    set(GPU_WITH_SOABI)
   endif()
 
-  run_python(IS_FREETHREADED_PYTHON
-    "import sysconfig; print(1 if sysconfig.get_config_var(\"Py_GIL_DISABLED\") else 0)"
-    "Failed to determine whether interpreter is free-threaded")
-
-  # Free-threaded Python doesn't yet support the stable ABI (see PEP 803/809),
-  # so avoid using the stable ABI under free-threading only.
-  if (ARG_USE_SABI AND NOT IS_FREETHREADED_PYTHON)
-    Python_add_library(${MOD_NAME} MODULE USE_SABI ${ARG_USE_SABI} ${SOABI_KEYWORD} "${ARG_SOURCES}")
+  if (GPU_USE_SABI)
+    Python_add_library(${GPU_MOD_NAME} MODULE USE_SABI ${GPU_USE_SABI} ${GPU_WITH_SOABI} "${GPU_SOURCES}")
   else()
-    Python_add_library(${MOD_NAME} MODULE ${SOABI_KEYWORD} "${ARG_SOURCES}")
+    Python_add_library(${GPU_MOD_NAME} MODULE ${GPU_WITH_SOABI} "${GPU_SOURCES}")
   endif()
 
-  if (ARG_LANGUAGE STREQUAL "HIP")
+  if (GPU_LANGUAGE STREQUAL "HIP")
     # Make this target dependent on the hipify preprocessor step.
-    add_dependencies(${MOD_NAME} hipify_all)
-    # Make sure we include the hipified versions of the headers, and avoid conflicts with the ones in the original source folder
-    target_include_directories(${MOD_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/csrc
-      ${ARG_INCLUDE_DIRECTORIES})
-  else()
-    target_include_directories(${MOD_NAME} PRIVATE csrc
-      ${ARG_INCLUDE_DIRECTORIES})
+    add_dependencies(${GPU_MOD_NAME} hipify${GPU_MOD_NAME})
   endif()
 
-  if (ARG_ARCHITECTURES)
-    set_target_properties(${MOD_NAME} PROPERTIES
-      ${ARG_LANGUAGE}_ARCHITECTURES "${ARG_ARCHITECTURES}")
+  if (GPU_ARCHITECTURES)
+    set_target_properties(${GPU_MOD_NAME} PROPERTIES
+      ${GPU_LANGUAGE}_ARCHITECTURES "${GPU_ARCHITECTURES}")
   endif()
 
-  target_compile_options(${MOD_NAME} PRIVATE
-    $<$<COMPILE_LANGUAGE:${ARG_LANGUAGE}>:${ARG_COMPILE_FLAGS}>)
+  set_property(TARGET ${GPU_MOD_NAME} PROPERTY CXX_STANDARD 17)
 
-  target_compile_definitions(${MOD_NAME} PRIVATE
-    "-DTORCH_EXTENSION_NAME=${MOD_NAME}")
+  target_compile_options(${GPU_MOD_NAME} PRIVATE
+    $<$<COMPILE_LANGUAGE:${GPU_LANGUAGE}>:${GPU_COMPILE_FLAGS}>)
 
-  target_link_libraries(${MOD_NAME} PRIVATE torch ${ARG_LIBRARIES})
+  target_compile_definitions(${GPU_MOD_NAME} PRIVATE
+    "-DTORCH_EXTENSION_NAME=${GPU_MOD_NAME}")
+
+  target_include_directories(${GPU_MOD_NAME} PRIVATE csrc
+    ${GPU_INCLUDE_DIRECTORIES})
+
+  target_link_libraries(${GPU_MOD_NAME} PRIVATE torch ${GPU_LIBRARIES})
 
   # Don't use `TORCH_LIBRARIES` for CUDA since it pulls in a bunch of
   # dependencies that are not necessary and may not be installed.
-  if (ARG_LANGUAGE STREQUAL "CUDA")
-    target_link_libraries(${MOD_NAME} PRIVATE torch CUDA::cudart CUDA::cuda_driver ${ARG_LIBRARIES})
+  if (GPU_LANGUAGE STREQUAL "CUDA")
+    target_link_libraries(${GPU_MOD_NAME} PRIVATE CUDA::cudart CUDA::cuda_driver)
   else()
-    target_link_libraries(${MOD_NAME} PRIVATE torch ${TORCH_LIBRARIES} ${ARG_LIBRARIES})
+    target_link_libraries(${GPU_MOD_NAME} PRIVATE ${TORCH_LIBRARIES})
   endif()
 
-  install(TARGETS ${MOD_NAME} LIBRARY DESTINATION ${ARG_DESTINATION} COMPONENT ${MOD_NAME})
+  install(TARGETS ${GPU_MOD_NAME} LIBRARY DESTINATION ${GPU_DESTINATION} COMPONENT ${GPU_MOD_NAME})
 endfunction()

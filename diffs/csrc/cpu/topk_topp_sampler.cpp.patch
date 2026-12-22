@@ -1,0 +1,12 @@
+diff --git a/csrc/cpu/topk_topp_sampler.cpp b/csrc/cpu/topk_topp_sampler.cpp
+index 3342f924d8..46db1c2fb4 100644
+--- a/csrc/cpu/topk_topp_sampler.cpp
++++ b/csrc/cpu/topk_topp_sampler.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ #include "cpu_arch_macros.h"
+ #include "cpu_types.hpp"
++#include "sleef_compat.hpp"
+ #include <algorithm>
+ #include <cmath>
+ #include <limits>

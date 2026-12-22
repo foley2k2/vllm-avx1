@@ -1,0 +1,20 @@
+diff --git a/vllm/platforms/cpu.py b/vllm/platforms/cpu.py
+index c6dcf6c17b..f0ad3ae25b 100644
+--- a/vllm/platforms/cpu.py
++++ b/vllm/platforms/cpu.py
+@@ -830,3 +830,15 @@ class CpuPlatform(Platform):
+             memory_usage += s.total_memory - s.available_memory
+ 
+         return memory_usage
++
++# Add AVX1 detection in cpu.py
++def has_avx_only() -> bool:
++    """Check if CPU has AVX but not AVX2"""
++    try:
++        import subprocess
++        result = subprocess.run(['lscpu'], capture_output=True, text=True)
++        if 'avx' in result.stdout.lower() and 'avx2' not in result.stdout.lower():
++            return True
++    except:
++        pass
++    return False

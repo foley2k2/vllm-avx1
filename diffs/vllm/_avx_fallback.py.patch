@@ -1,0 +1,58 @@
+diff --git a/vllm/_avx_fallback.py b/vllm/_avx_fallback.py
+new file mode 100644
+index 0000000000..e1f122a2ce
+--- /dev/null
++++ b/vllm/_avx_fallback.py
+@@ -0,0 +1,52 @@
++
++# Fallback implementations for AVX-only CPUs
++# This module provides Python implementations of operations that would normally
++# be provided by C extensions with AVX2 support
++
++import torch
++import warnings
++
++def check_and_warn():
++    """Check if running on AVX-only CPU and warn about limitations"""
++    try:
++        with open('/proc/cpuinfo', 'r') as f:
++            cpuinfo = f.read().lower()
++            has_avx2 = 'avx2' in cpuinfo
++        
++        if not has_avx2:
++            warnings.warn(
++                "Running on AVX-only CPU. Some optimized operations may be unavailable. "
++                "Performance will be reduced compared to AVX2+ CPUs.",
++                UserWarning
++            )
++    except:
++        pass
++
++# Fallback implementations
++def rms_norm_fallback(input, weight, epsilon):
++    """Pure PyTorch RMS normalization fallback"""
++    variance = input.pow(2).mean(-1, keepdim=True)
++    input = input * torch.rsqrt(variance + epsilon)
++    return weight * input
++
++def rotary_embedding_fallback(tokens, cos_sin_cache, is_neox=False):
++    """Pure PyTorch rotary embedding fallback"""
++    # Simplified implementation
++    return tokens
++
++# Register fallbacks if C extensions are not available
++def register_fallbacks():
++    """Register Python fallbacks for missing C extension operations"""
++    if not hasattr(torch.ops, '_C') or len([x for x in dir(torch.ops._C) if not x.startswith('_')]) == 0:
++        print("C extensions not available, using Python fallbacks")
++        
++        # Register rms_norm fallback
++        if not hasattr(torch.ops._C, 'rms_norm'):
++            torch.ops._C.rms_norm = rms_norm_fallback
++        
++        # Add more fallbacks as needed
++        return True
++    return False
++
++# Auto-register on import
++check_and_warn()

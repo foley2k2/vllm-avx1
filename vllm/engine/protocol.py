@@ -1,377 +1,302 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Iterable, Mapping
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import AsyncGenerator, List, Mapping, Optional
 
-from vllm.config import ModelConfig, VllmConfig
-from vllm.config.kv_events import KVEventsConfig
-from vllm.distributed.weight_transfer.base import (
-    WeightTransferInitRequest,
-    WeightTransferUpdateRequest,
-)
-from vllm.inputs import EngineInput, PromptType
+from vllm.beam_search import BeamSearchSequence, create_sort_beams_key_function
+from vllm.config import DecodingConfig, ModelConfig, VllmConfig
+from vllm.core.scheduler import SchedulerOutputs
+from vllm.inputs.data import PromptType, TokensPrompt
+from vllm.inputs.parse import is_explicit_encoder_decoder_prompt
+from vllm.inputs.preprocess import InputPreprocessor
+from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.outputs import PoolingRequestOutput, RequestOutput
+from vllm.model_executor.layers.sampler import SamplerOutput
+from vllm.outputs import CompletionOutput, PoolingRequestOutput, RequestOutput
 from vllm.pooling_params import PoolingParams
-from vllm.renderers import BaseRenderer
-from vllm.sampling_params import SamplingParams
-from vllm.tasks import SupportedTask
-from vllm.v1.engine import (
-    CheckpointState,
-    EngineCoreRequest,
-    KVCacheGroupMetadata,
-)
-from vllm.v1.engine.input_processor import InputProcessor
-from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
-from vllm.v1.kv_hints import KvHintsEnvelope
+from vllm.prompt_adapter.request import PromptAdapterRequest
+from vllm.sampling_params import BeamSearchParams, SamplingParams
+from vllm.transformers_utils.tokenizer import AnyTokenizer
+from vllm.utils import Device, collect_from_async_generator, random_uuid
 
-if TYPE_CHECKING:
-    from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
-    from vllm.v1.engine import PauseMode
-
-
-@dataclass(slots=True)
-class StreamingInput:
-    """Input data for a streaming generation request.
-
-    This is used with generate() to support multi-turn streaming sessions
-    where inputs are provided via an async generator.
-    """
-
-    prompt: PromptType | EngineInput
-    sampling_params: SamplingParams | None = None
+logger = init_logger(__name__)
 
 
 class EngineClient(ABC):
-    """Protocol class for Clients to Engine."""
-
-    vllm_config: VllmConfig
-    model_config: ModelConfig
-    renderer: BaseRenderer
-    input_processor: InputProcessor
+    """Protocol class for Clients to Engine"""
 
     @property
     @abstractmethod
-    def is_running(self) -> bool: ...
+    def is_running(self) -> bool:
+        ...
 
     @property
     @abstractmethod
-    def is_stopped(self) -> bool: ...
+    def is_stopped(self) -> bool:
+        ...
 
     @property
     @abstractmethod
-    def errored(self) -> bool: ...
-
-    @property
-    def should_keep_api_server_alive(self) -> bool:
-        return False
+    def errored(self) -> bool:
+        ...
 
     @property
     @abstractmethod
-    def dead_error(self) -> BaseException: ...
-
-    def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
-        """KV-event publisher config of each engine, keyed by DP rank."""
-        return {}
-
-    def check_admission(  # noqa: B027
-        self, n: int = 1, request_id: str | None = None
-    ) -> None:
-        """Reject the request up front if it would exceed queue limits.
-
-        Called before a response is started so that overload rejections can
-        carry an HTTP status, which is not possible once a streaming response
-        has begun. Engines without admission control accept everything.
-
-        Args:
-            n: Number of sequences the request will occupy.
-            request_id: Request id, used for logging only.
-
-        Raises:
-            GracefulHTTPError: If the request cannot be admitted.
-
-        """
+    def dead_error(self) -> BaseException:
+        ...
 
     @abstractmethod
     def generate(
         self,
-        prompt: EngineCoreRequest
-        | PromptType
-        | EngineInput
-        | AsyncGenerator[StreamingInput, None],
+        prompt: PromptType,
         sampling_params: SamplingParams,
         request_id: str,
-        *,
-        prompt_text: str | None = None,
-        lora_request: LoRARequest | None = None,
-        tokenization_kwargs: dict[str, Any] | None = None,
-        trace_headers: Mapping[str, str] | None = None,
+        lora_request: Optional[LoRARequest] = None,
+        trace_headers: Optional[Mapping[str, str]] = None,
+        prompt_adapter_request: Optional[PromptAdapterRequest] = None,
         priority: int = 0,
-        data_parallel_rank: int | None = None,
-        session_id: str | None = None,
-        kv_hints: KvHintsEnvelope | None = None,
-        reasoning_ended: bool | None = None,
-        reasoning_parser_kwargs: dict[str, Any] | None = None,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Generate outputs for a request."""
         ...
 
+    async def beam_search(
+        self,
+        prompt: PromptType,
+        request_id: str,
+        params: BeamSearchParams,
+    ) -> AsyncGenerator[RequestOutput, None]:
+
+        beam_width = params.beam_width
+        max_tokens = params.max_tokens
+        ignore_eos = params.ignore_eos
+        temperature = params.temperature
+        length_penalty = params.length_penalty
+        include_stop_str_in_output = params.include_stop_str_in_output
+
+        preprocessor = await self.get_input_preprocessor()
+        tokenizer_group = preprocessor.get_tokenizer_group()
+        tokenizer = await tokenizer_group.get_lora_tokenizer_async()
+
+        if is_explicit_encoder_decoder_prompt(prompt):
+            raise NotImplementedError
+        else:
+            processed_inputs = preprocessor._prompt_to_llm_inputs(prompt)
+
+        prompt_token_ids = processed_inputs["prompt_token_ids"]
+        prompt_text = processed_inputs.get("prompt")
+        multi_modal_data = processed_inputs.get("multi_modal_data")
+        mm_processor_kwargs = processed_inputs.get("mm_processor_kwargs")
+
+        tokenized_length = len(prompt_token_ids)
+
+        sort_beams_key = create_sort_beams_key_function(
+            tokenizer.eos_token_id, length_penalty)
+
+        beam_search_params = SamplingParams(
+            logprobs=2 * beam_width,
+            max_tokens=1,
+            temperature=temperature,
+        )
+        all_beams = [
+            BeamSearchSequence(tokens=prompt_token_ids,
+                               cum_logprob=0,
+                               logprobs=[],
+                               multi_modal_data=multi_modal_data,
+                               mm_processor_kwargs=mm_processor_kwargs)
+        ]
+        completed = []
+
+        for _ in range(max_tokens):
+            prompts_batch = [
+                TokensPrompt(prompt_token_ids=beam.tokens,
+                             multi_modal_data=beam.multi_modal_data,
+                             mm_processor_kwargs=beam.mm_processor_kwargs)
+                for beam in all_beams
+            ]
+
+            tasks = []
+
+            request_id = f"beam_search-{random_uuid()}"
+            for i, individual_prompt in enumerate(prompts_batch):
+                request_id_item = f"{request_id}-{i}"
+                task = asyncio.create_task(
+                    collect_from_async_generator(
+                        self.generate(individual_prompt, beam_search_params,
+                                      request_id_item)))
+                tasks.append(task)
+
+            output = await asyncio.gather(*tasks)
+
+            output = [x[0] for x in output]
+
+            new_beams = []
+            for i, current_beam in enumerate(all_beams):
+                result = output[i]
+
+                if result.outputs[0].logprobs is not None:
+                    logprobs = result.outputs[0].logprobs[0]
+                    for token_id, logprob_obj in logprobs.items():
+                        if token_id == tokenizer.eos_token_id and \
+                            not ignore_eos:
+                            completed.append(
+                                BeamSearchSequence(
+                                    tokens=current_beam.tokens +
+                                    [token_id] if include_stop_str_in_output
+                                    else current_beam.tokens,
+                                    logprobs=current_beam.logprobs +
+                                    [logprobs],
+                                    cum_logprob=current_beam.cum_logprob +
+                                    logprob_obj.logprob,
+                                    finish_reason="stop",
+                                    stop_reason=tokenizer.eos_token_id))
+                        else:
+                            new_beams.append(
+                                BeamSearchSequence(
+                                    tokens=current_beam.tokens + [token_id],
+                                    logprobs=current_beam.logprobs +
+                                    [logprobs],
+                                    cum_logprob=current_beam.cum_logprob +
+                                    logprob_obj.logprob,
+                                    multi_modal_data=current_beam.
+                                    multi_modal_data,
+                                    mm_processor_kwargs=current_beam.
+                                    mm_processor_kwargs))
+
+            sorted_beams = sorted(new_beams, key=sort_beams_key, reverse=True)
+            all_beams = sorted_beams[:beam_width]
+
+        completed.extend(all_beams)
+        sorted_completed = sorted(completed, key=sort_beams_key, reverse=True)
+        best_beams = sorted_completed[:beam_width]
+
+        for beam in best_beams:
+            if (beam.tokens[-1] == tokenizer.eos_token_id and not ignore_eos):
+                # Skip the eos token in the text.
+                tokens = beam.tokens[tokenized_length:-1]
+            else:
+                tokens = beam.tokens[tokenized_length:]
+            beam.text = tokenizer.decode(tokens)
+
+        beam_search_output = RequestOutput(
+            request_id=request_id,
+            prompt=prompt_text,
+            outputs=[
+                CompletionOutput(text=beam.text,
+                                 cumulative_logprob=beam.cum_logprob,
+                                 token_ids=beam.tokens[tokenized_length:],
+                                 index=i,
+                                 logprobs=beam.logprobs,
+                                 finish_reason=beam.finish_reason if
+                                 beam.finish_reason is not None else "length",
+                                 stop_reason=beam.stop_reason)
+                for (i, beam) in enumerate(best_beams)
+            ],
+            finished=True,
+            prompt_token_ids=prompt_token_ids,
+            prompt_logprobs=None)
+
+        yield beam_search_output
+
     @abstractmethod
     def encode(
         self,
-        prompt: PromptType | EngineInput,
+        prompt: PromptType,
         pooling_params: PoolingParams,
         request_id: str,
-        lora_request: LoRARequest | None = None,
-        trace_headers: Mapping[str, str] | None = None,
+        lora_request: Optional[LoRARequest] = None,
+        trace_headers: Optional[Mapping[str, str]] = None,
         priority: int = 0,
-        tokenization_kwargs: dict[str, Any] | None = None,
-        reasoning_ended: bool | None = None,
     ) -> AsyncGenerator[PoolingRequestOutput, None]:
         """Generate outputs for a request from a pooling model."""
         ...
 
     @abstractmethod
-    async def abort(self, request_id: str | Iterable[str]) -> None:
+    async def abort(self, request_id: str) -> None:
         """Abort a request.
 
         Args:
-            request_id: The unique id of the request,
-                        or an iterable of such ids.
-
+            request_id: The unique id of the request.
         """
         ...
 
     @abstractmethod
-    async def notify_kv_transfer_request_rejected(
+    async def get_vllm_config(self) -> VllmConfig:
+        """Get the vllm configuration of the vLLM engine."""
+        ...
+
+    @abstractmethod
+    async def get_model_config(self) -> ModelConfig:
+        """Get the model configuration of the vLLM engine."""
+        ...
+
+    @abstractmethod
+    async def get_decoding_config(self) -> DecodingConfig:
+        """Get the decoding configuration of the vLLM engine."""
+        ...
+
+    @abstractmethod
+    async def get_input_preprocessor(self) -> InputPreprocessor:
+        """Get the input processor of the vLLM engine."""
+        ...
+
+    @abstractmethod
+    async def get_tokenizer(
         self,
-        request_id: str,
-        kv_transfer_params: dict[str, Any],
-        *,
-        data_parallel_rank: int | None = None,
-    ) -> None:
-        """Notify the engine that a KV-transfer request was rejected before
-        engine admission, so connector-side cleanup can run (e.g. free
-        prefill blocks pinned on the P node).
-        """
+        lora_request: Optional[LoRARequest] = None,
+    ) -> AnyTokenizer:
+        """Get the appropriate tokenizer for the request"""
         ...
 
     @abstractmethod
-    async def is_tracing_enabled(self) -> bool: ...
+    async def is_tracing_enabled(self) -> bool:
+        ...
 
     @abstractmethod
-    async def do_log_stats(self) -> None: ...
+    async def do_log_stats(
+        self,
+        scheduler_outputs: Optional[SchedulerOutputs] = None,
+        model_output: Optional[List[SamplerOutput]] = None,
+    ) -> None:
+        ...
 
     @abstractmethod
     async def check_health(self) -> None:
-        """Raise if unhealthy."""
+        """Raise if unhealthy"""
         ...
 
     @abstractmethod
-    async def start_profile(
-        self,
-        profile_prefix: str | None = None,
-        *,
-        delay_iterations: int | None = None,
-        max_iterations: int | None = None,
-        profiler_kwargs: dict[str, Any] | None = None,
-    ) -> None:
-        """Start profiling with optional per-session overrides."""
+    async def start_profile(self) -> None:
+        """Start profiling the engine"""
         ...
 
     @abstractmethod
     async def stop_profile(self) -> None:
-        """Stop profiling the engine."""
+        """Start profiling the engine"""
         ...
 
     @abstractmethod
-    async def reset_mm_cache(self) -> None:
-        """Reset the multi-modal cache."""
+    async def reset_prefix_cache(self,
+                                 device: Optional[Device] = None) -> None:
+        """Reset the prefix cache"""
         ...
 
     @abstractmethod
-    async def reset_encoder_cache(self) -> None:
-        """Reset the encoder cache."""
+    async def sleep(self, level: int = 1) -> None:
+        """Sleep the engine"""
         ...
 
     @abstractmethod
-    async def reset_prefix_cache(
-        self, reset_running_requests: bool = False, reset_connector: bool = False
-    ) -> bool:
-        """Reset the prefix cache and optionally any configured connector cache."""
-        ...
-
-    @abstractmethod
-    async def sleep(
-        self, level: int = 1, mode: "PauseMode" = "abort", reset_connector: bool = True
-    ) -> None:
-        """Sleep the engine."""
-        ...
-
-    @abstractmethod
-    async def release_kv_cache_memory(self, reset_connector: bool = True) -> None:
-        """Discard KV cache physical GPU memory. Requires a completed pause."""
-        ...
-
-    @abstractmethod
-    async def wake_up(self, tags: list[str] | None = None) -> bool:
-        """Wake the tagged resources; return whether every engine is fully awake."""
+    async def wake_up(self, tags: Optional[list[str]] = None) -> None:
+        """Wake up the engine"""
         ...
 
     @abstractmethod
     async def is_sleeping(self) -> bool:
-        """Check whether the engine is sleeping."""
+        """Check whether the engine is sleeping"""
         ...
 
     @abstractmethod
-    async def checkpoint_prepare(
-        self, mode: "PauseMode" = "wait", release_weights: bool = False
-    ) -> str | None:
-        """Drain with `mode`, then release what a checkpoint must not contain.
-        With `release_weights`, also release model weights (reloaded on
-        restore). Returns why the engine cannot prepare, with nothing changed,
-        or None."""
-        ...
-
-    @abstractmethod
-    async def checkpoint_restore(self) -> None:
-        """Bring back what preparing released, in the restored process or in place."""
-        ...
-
-    @abstractmethod
-    async def checkpoint_state(self) -> tuple[CheckpointState, str | None]:
-        """Return the checkpoint lifecycle state and the error that failed it."""
-        ...
-
-    @abstractmethod
-    async def add_lora(self, lora_request: LoRARequest) -> bool:
+    async def add_lora(self, lora_request: LoRARequest) -> None:
         """Load a new LoRA adapter into the engine for future requests."""
         ...
-
-    @abstractmethod
-    async def pause_generation(
-        self,
-        *,
-        mode: "PauseMode" = "abort",
-        clear_cache: bool = True,
-    ) -> None:
-        """Pause new generation/encoding requests.
-
-        Args:
-            mode: How to handle in-flight requests:
-                - `"abort"`: Abort all in-flight requests immediately
-                  and return partial results with "abort" reason (default).
-                - `"wait"`: Wait for in-flight requests to complete.
-                - `"keep"`: Freeze requests in queue; they resume on
-                  `resume_generation`.
-            clear_cache: DEPRECATED. Whether to clear KV and prefix caches
-                after draining.
-
-        """
-        ...
-
-    @abstractmethod
-    async def resume_generation(self) -> None:
-        """Resume accepting generation/encoding requests."""
-        ...
-
-    @abstractmethod
-    async def is_paused(self) -> bool:
-        """Return whether the engine is currently paused."""
-        ...
-
-    @abstractmethod
-    def shutdown(self, timeout: float | None = None) -> None:
-        """Shutdown the engine with optional timeout."""
-        ...
-
-    async def scale_elastic_ep(
-        self, new_data_parallel_size: int, drain_timeout: int = 300
-    ) -> None:
-        """Scale the engine."""
-        raise NotImplementedError
-
-    async def get_external_elastic_ep_status(
-        self,
-    ) -> dict[str, str | int | None] | None:
-        """Return shared external Elastic EP operation status, if enabled."""
-        return None
-
-    async def check_health_generate(self, timeout_s: float) -> None:
-        """Raise if the engine is not ready to execute model work."""
-        raise NotImplementedError
-
-    async def collective_rpc(
-        self,
-        method: str,
-        timeout: float | None = None,
-        args: tuple = (),
-        kwargs: dict | None = None,
-    ):
-        """Perform a collective RPC call to the given path."""
-        raise NotImplementedError
-
-    async def compute_weight_checksums(
-        self, model: "WeightCheckerModel" = "target"
-    ) -> list[dict[str, str]]:
-        """Return rank-qualified weight digests from every worker of every engine."""
-        raise NotImplementedError
-
-    async def handle_fault(
-        self, fault_tolerance_request: FaultToleranceRequest
-    ) -> FaultToleranceResult:
-        """Send fault tolerance instruction to the engine."""
-        raise NotImplementedError
-
-    async def get_status(self):
-        """Get fault tolerance status of all engines."""
-        raise NotImplementedError
-
-    async def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
-        """Get supported tasks."""
-        raise NotImplementedError
-
-    def get_kv_cache_group_metadata(self) -> list[KVCacheGroupMetadata]:
-        """Get the engine's KV cache group layout."""
-        raise NotImplementedError
-
-    async def init_weight_transfer_engine(
-        self, init_request: WeightTransferInitRequest
-    ) -> None:
-        """Initialize weight transfer for RL training."""
-        raise NotImplementedError
-
-    async def shutdown_weight_transfer_engine(self) -> None:
-        """Release the trainer connection without shutting down inference."""
-        raise NotImplementedError
-
-    async def stage_weights(self, request: WeightTransferUpdateRequest) -> None:
-        """Stage the next version while serving; returns when staging is done."""
-        raise NotImplementedError
-
-    async def start_weight_update(self) -> None:
-        """Start a new weight update."""
-        raise NotImplementedError
-
-    async def start_draft_weight_update(self) -> None:
-        """Start a new weight update targeting the speculative draft model."""
-        raise NotImplementedError
-
-    async def update_weights(self, request: WeightTransferUpdateRequest) -> None:
-        """Batched weight update for RL training."""
-        raise NotImplementedError
-
-    async def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
-        raise NotImplementedError
-
-    async def update_weight_version(self, new_version: str) -> None:
-        """Set the weight version without updating weights."""
-        raise NotImplementedError
-
-    async def get_weight_version(self) -> str:
-        """Return the latest committed weight version."""
-        raise NotImplementedError

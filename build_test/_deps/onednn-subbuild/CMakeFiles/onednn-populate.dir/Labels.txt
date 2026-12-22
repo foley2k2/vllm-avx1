@@ -1,0 +1,14 @@
+# Target labels
+ onednn-populate
+# Source files and their labels
+/home/jarvis/vllm-avx1/build_test/_deps/onednn-subbuild/CMakeFiles/onednn-populate
+/home/jarvis/vllm-avx1/build_test/_deps/onednn-subbuild/CMakeFiles/onednn-populate.rule
+/home/jarvis/vllm-avx1/build_test/_deps/onednn-subbuild/CMakeFiles/onednn-populate-complete.rule
+/home/jarvis/vllm-avx1/build_test/_deps/onednn-subbuild/onednn-populate-prefix/src/onednn-populate-stamp/onednn-populate-build.rule
+/home/jarvis/vllm-avx1/build_test/_deps/onednn-subbuild/onednn-populate-prefix/src/onednn-populate-stamp/onednn-populate-configure.rule
+/home/jarvis/vllm-avx1/build_test/_deps/onednn-subbuild/onednn-populate-prefix/src/onednn-populate-stamp/onednn-populate-download.rule
+/home/jarvis/vllm-avx1/build_test/_deps/onednn-subbuild/onednn-populate-prefix/src/onednn-populate-stamp/onednn-populate-install.rule
+/home/jarvis/vllm-avx1/build_test/_deps/onednn-subbuild/onednn-populate-prefix/src/onednn-populate-stamp/onednn-populate-mkdir.rule
+/home/jarvis/vllm-avx1/build_test/_deps/onednn-subbuild/onednn-populate-prefix/src/onednn-populate-stamp/onednn-populate-patch.rule
+/home/jarvis/vllm-avx1/build_test/_deps/onednn-subbuild/onednn-populate-prefix/src/onednn-populate-stamp/onednn-populate-test.rule
+/home/jarvis/vllm-avx1/build_test/_deps/onednn-subbuild/onednn-populate-prefix/src/onednn-populate-stamp/onednn-populate-update.rule

@@ -3,18 +3,12 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
-from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar
+from enum import Enum
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar, get_args
 
 import numpy as np
 import torch
-
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    kFp8Dynamic64Sym,
-    kFp8Dynamic128Sym,
-    kFp8StaticTensorSym,
-    kNvfp4Dynamic,
-)
+from typing_extensions import deprecated
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -22,17 +16,13 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.linear import ColumnParallelLinear
     from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
     from vllm.platforms.interface import DeviceCapability
-    from vllm.v1.kv_cache_interface import (
-        KVCacheLayout,
-        KVCacheSpec,
-        KVQuantMode,
-    )
-
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout, get_kv_quant_mode
+    from vllm.v1.attention.backends.utils import KVCacheLayoutType
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
 
-class AttentionType(StrEnum):
-    """Attention type.
+class AttentionType(str, Enum):
+    """
+    Attention type.
     Use string to be compatible with `torch.compile`.
     """
 
@@ -46,45 +36,29 @@ class AttentionType(StrEnum):
     """Attention between dec. Q and enc. K/V for encoder-decoder."""
 
 
-@dataclass(frozen=True, slots=True)
 class MultipleOf:
     base: int
 
-    def __repr__(self) -> str:
-        return f"MultipleOf({self.base})"
+    def __init__(self, base: int):
+        self.base = base
 
 
 class AttentionBackend(ABC):
     """Abstract class for attention backends."""
 
+    # For some attention backends, we allocate an output tensor before
+    # calling the custom op. When piecewise cudagraph is enabled, this
+    # makes sure the output tensor is allocated inside the cudagraph.
+    accept_output_buffer: bool = False
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
-    supported_kv_cache_dtypes: ClassVar[list["CacheDType"]] = [
-        "auto",
-        "float16",
-        "bfloat16",
-    ]
+    supported_kv_cache_dtypes: ClassVar[list["CacheDType"]] = ["auto", "bfloat16"]
 
     # Does attention's forward() include kv cache update?
     forward_includes_kv_cache_update: bool = True
 
-    # Can forward() run with key/value omitted after a fused op wrote the cache?
-    supports_kv_cache_update_bypass: bool = False
-
     @staticmethod
-    def get_supported_kernel_block_sizes(
-        kv_cache_spec: "KVCacheSpec | None" = None,
-    ) -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes() -> list[int | MultipleOf]:
         return [MultipleOf(1)]
-
-    @classmethod
-    def get_supported_kernel_block_sizes_for_layers(
-        cls,
-        kv_cache_spec: "KVCacheSpec | None",
-        layer_names: list[str],
-    ) -> list[int | MultipleOf]:
-        """Kernel block sizes for the named layers. Override when the sizes depend
-        on layer geometry that the cache spec does not hold, such as query heads."""
-        return cls.get_supported_kernel_block_sizes(kv_cache_spec)
 
     @staticmethod
     @abstractmethod
@@ -101,6 +75,48 @@ class AttentionBackend(ABC):
     def get_builder_cls():  # -> Type["AttentionMetadataBuilder"]:
         raise NotImplementedError
 
+    @staticmethod
+    @abstractmethod
+    def get_kv_cache_shape(
+        num_blocks: int,
+        block_size: int,
+        num_kv_heads: int,
+        head_size: int,
+        cache_dtype_str: str = "auto",
+    ) -> tuple[int, ...]:
+        raise NotImplementedError
+
+    @staticmethod
+    def get_kv_cache_stride_order(
+        include_num_layers_dimension: bool = False,
+    ) -> tuple[int, ...]:
+        """
+        Get the physical (memory layout) ordering of the kv cache dimensions.
+        e.g. if the KV cache shape is
+        [2, num_blocks, block_size, num_heads, head_size],
+        and get_kv_cache_stride_order returns (1, 3, 0, 2, 4) then the physical
+        ordering of dimensions is
+        [num_blocks, num_heads, 2, block_size, head_size].
+
+        If this function is unimplemented / raises NotImplementedError,
+        the physical layout of the KV cache will match the logical shape.
+
+        Args:
+            include_num_layers_dimension: if True, includes an additional
+                num_layers dimension, which is assumed to be prepended
+                to the logical KV cache shape.
+                With the above example, a return value (2, 4, 0, 1, 3, 5)
+                corresponds to
+                [num_blocks, num_heads, num_layers, 2, block_size, head_size].
+
+                If an additional dimension is NOT included in the returned
+                tuple, the physical layout will not include a layers dimension.
+
+        Returns:
+            A tuple of ints which is a permutation of range(len(shape)).
+        """
+        raise NotImplementedError
+
     @classmethod
     def full_cls_name(cls) -> tuple[str, str]:
         return (cls.__module__, cls.__qualname__)
@@ -113,11 +129,6 @@ class AttentionBackend(ABC):
     def supports_head_size(cls, head_size: int) -> bool:
         supported_head_sizes = cls.get_supported_head_sizes()
         return (not supported_head_sizes) or head_size in supported_head_sizes
-
-    @classmethod
-    def supports_head_size_v(cls, head_size: int, head_size_v: int) -> bool:
-        """Whether the backend can serve a V head size that differs from K's."""
-        return head_size_v == head_size
 
     @classmethod
     def supports_dtype(cls, dtype: torch.dtype) -> bool:
@@ -133,8 +144,14 @@ class AttentionBackend(ABC):
 
     @classmethod
     def supports_block_size(cls, block_size: int | None) -> bool:
+        from vllm.config.cache import BlockSize
+
         if block_size is None:
             return True
+
+        valid_sizes = get_args(BlockSize)
+        if block_size not in valid_sizes:
+            return False
 
         supported_kernel_block_sizes = cls.get_supported_kernel_block_sizes()
         if not supported_kernel_block_sizes:
@@ -149,31 +166,6 @@ class AttentionBackend(ABC):
             if block_size % supported_size == 0:
                 return True
         return False
-
-    @classmethod
-    def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
-        """Adjust the layer's KV cache spec for this backend's kernels. Used when the
-        kernels want KV packed in a specific way.
-
-        NOTE: temporary compatibility API. Today the Attention layer builds the spec
-        from the model config and the backend only gets to adjust it post-hoc; the end
-        state is for the backend to build and return the spec directly, at which point
-        this hook goes away.
-
-        (see: https://github.com/vllm-project/vllm/issues/42449)
-        """
-        return spec
-
-    @classmethod
-    def get_preferred_block_size(cls, default_block_size: int) -> int:
-        supported_sizes = cls.get_supported_kernel_block_sizes()
-        if not supported_sizes:
-            return default_block_size
-
-        if cls.supports_block_size(default_block_size):
-            return default_block_size
-
-        return min(s.base if isinstance(s, MultipleOf) else s for s in supported_sizes)
 
     @classmethod
     def is_mla(cls) -> bool:
@@ -196,75 +188,6 @@ class AttentionBackend(ABC):
         return False
 
     @classmethod
-    def supports_per_head_quant_scales(cls) -> bool:
-        return False
-
-    @classmethod
-    def supports_sliding_window(cls) -> bool:
-        return False
-
-    @classmethod
-    def supports_rswa(cls) -> bool:
-        return False
-
-    @classmethod
-    def supports_non_causal(cls) -> bool:
-        """Check if backend supports non-causal (bidirectional) attention
-        for decoder models.
-
-        Unlike ENCODER_ONLY attention type which implies a different
-        execution model, this refers to non-causal attention within the
-        standard paged-KV-cache decoder path.
-        """
-        return False
-
-    @classmethod
-    def supports_batch_invariance(cls) -> bool:
-        return False
-
-    @classmethod
-    def supports_kv_connector(cls) -> bool:
-        return True
-
-    @classmethod
-    def supports_hisparse(cls) -> bool:
-        return False
-
-    @classmethod
-    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
-        """Whether this backend can run a batch whose device query_start_loc disagrees
-        with the CPU one; backends that plan off the CPU query lengths must opt out.
-
-        Currently only verification requests are affected: adaptive verification trims
-        their drafts on device. On the CPU the draft budget is evenly distributed across
-        requests, so the total draft budget, the decode/prefill split point and the CPU
-        prefill query lengths all stay correct.
-
-        SSM backends opt out: their recurrent-state planning is built from the CPU
-        per-request boundaries, which the trimmed batch no longer matches.
-        """
-        return not cls.is_ssm()
-
-    @classmethod
-    def supports_pcp(cls) -> bool:
-        try:
-            return cls.get_impl_cls().supports_pcp
-        except NotImplementedError:
-            return False
-
-    @classmethod
-    def supports_dcp(cls) -> bool:
-        try:
-            return cls.get_impl_cls().supports_dcp
-        except NotImplementedError:
-            return False
-
-    @classmethod
-    def supports_non_causal_dcp(cls) -> bool:
-        builder_cls = cls.get_builder_cls()
-        return bool(getattr(builder_cls, "supports_non_causal_multi_token_dcp", False))
-
-    @classmethod
     def supports_attn_type(cls, attn_type: str) -> bool:
         """Check if backend supports a given attention type.
 
@@ -283,11 +206,10 @@ class AttentionBackend(ABC):
         head_size: int,
         dtype: torch.dtype,
         kv_cache_dtype: "CacheDType | None",
-        block_size: int | None,
+        block_size: int,
         use_mla: bool,
         has_sink: bool,
         use_sparse: bool,
-        use_mm_prefix: bool,
         device_capability: "DeviceCapability",
     ) -> str | None:
         return None
@@ -298,23 +220,13 @@ class AttentionBackend(ABC):
         head_size: int,
         dtype: torch.dtype,
         kv_cache_dtype: "CacheDType | None",
-        block_size: int | None,
+        block_size: int,
         use_mla: bool,
         has_sink: bool,
         use_sparse: bool,
         use_mm_prefix: bool,
-        use_per_head_quant_scales: bool,
         device_capability: "DeviceCapability",
         attn_type: str,
-        has_sliding_window: bool = False,
-        use_non_causal: bool = False,
-        use_batch_invariant: bool = False,
-        use_kv_connector: bool = False,
-        use_pcp: bool = False,
-        use_adaptive_verification: bool = False,
-        use_dcp: bool = False,
-        use_rswa: bool = False,
-        use_hisparse: bool = False,
     ) -> list[str]:
         invalid_reasons = []
         if not cls.supports_head_size(head_size):
@@ -335,44 +247,16 @@ class AttentionBackend(ABC):
             else:
                 invalid_reasons.append("non-MLA not supported")
         if has_sink and not cls.supports_sink():
-            invalid_reasons.append("attention sinks not supported")
+            invalid_reasons.append("sink setting not supported")
         if use_sparse != cls.is_sparse():
             if use_sparse:
                 invalid_reasons.append("sparse not supported")
             else:
                 invalid_reasons.append("non-sparse not supported")
-        if use_per_head_quant_scales and not cls.supports_per_head_quant_scales():
-            invalid_reasons.append("per-head quant scales not supported")
         if not cls.supports_compute_capability(device_capability):
             invalid_reasons.append("compute capability not supported")
         if not cls.supports_attn_type(attn_type):
             invalid_reasons.append(f"attention type {attn_type} not supported")
-        if has_sliding_window and not cls.supports_sliding_window():
-            invalid_reasons.append("sliding window not supported")
-        if use_rswa and not cls.supports_rswa():
-            invalid_reasons.append("R-SWA not supported")
-        if use_non_causal and not cls.supports_non_causal():
-            invalid_reasons.append("non-causal attention not supported")
-        if use_mla and use_non_causal and use_dcp and not cls.supports_non_causal_dcp():
-            invalid_reasons.append("non-causal MLA attention with DCP not supported")
-        if use_batch_invariant and not cls.supports_batch_invariance():
-            invalid_reasons.append("batch invariance not supported")
-        if use_kv_connector and not cls.supports_kv_connector():
-            invalid_reasons.append("KV connector not supported")
-        if use_hisparse and not cls.supports_hisparse():
-            invalid_reasons.append("HiSparse not supported")
-        if use_pcp and not cls.supports_pcp():
-            invalid_reasons.append("PCP not supported")
-        if use_dcp and not cls.supports_dcp():
-            invalid_reasons.append("DCP not supported")
-        if (
-            use_adaptive_verification
-            and not cls.supports_device_cpu_query_lens_mismatch()
-        ):
-            invalid_reasons.append(
-                "device-cpu query lens mismatch not supported, "
-                "this is needed for adaptive verification"
-            )
         combination_reason = cls.supports_combination(
             head_size,
             dtype,
@@ -381,7 +265,6 @@ class AttentionBackend(ABC):
             use_mla,
             has_sink,
             use_sparse,
-            use_mm_prefix,
             device_capability,
         )
         if combination_reason is not None:
@@ -389,14 +272,8 @@ class AttentionBackend(ABC):
         return invalid_reasons
 
     @classmethod
-    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...] | None:
-        """Layouts this backend's kernels can consume, most preferred first, or
-        None when the kernels consume any layout and express no preference."""
+    def get_required_kv_cache_layout(cls) -> "KVCacheLayoutType | None":
         return None
-
-    @classmethod
-    def is_ssm(cls) -> bool:
-        return False
 
 
 class AttentionMetadata:
@@ -406,9 +283,10 @@ class AttentionMetadata:
 T = TypeVar("T", bound=AttentionMetadata)
 
 
-@dataclass(slots=True)
+@dataclass
 class CommonAttentionMetadata:
-    """Per-batch attention metadata, shared across layers and backends.
+    """
+    Per-batch attention metadata, shared across layers and backends.
     AttentionMetadataBuilder instances use it to construct per-layer metadata.
 
     For many of the tensors we keep both GPU and CPU versions.
@@ -434,81 +312,65 @@ class CommonAttentionMetadata:
     block_table_tensor: torch.Tensor
     slot_mapping: torch.Tensor
 
-    causal: bool | torch.Tensor = True
-
-    pcp_partitioned: bool = False
-    """Whether this forward's query tokens are partitioned across PCP ranks.
-    If True, slot_mapping covers the PCP-gathered rows in rank-major order and
-    PCP forward paths gather their KV-cache inputs before writing. False for
-    rank-local forwards, including draft decodes on PCP workers. This
-    describes the runtime forward layout only; the physical PCP topology lives
-    in ParallelConfig."""
+    causal: bool = True
 
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
     num_logits_indices: int | None = None
-    max_logits_per_req: int | None = None
 
     # Needed by CrossAttentionBuilder
     encoder_seq_lens: torch.Tensor | None = None
     encoder_seq_lens_cpu: np.ndarray | None = None
 
     dcp_local_seq_lens: torch.Tensor | None = None
+    dcp_local_seq_lens_cpu: torch.Tensor | None = None
     """Sequence lengths of the local rank in decode context parallelism world"""
 
-    dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
-    """(batch_size,) CPU upper bound on dcp_local_seq_lens. Under PCP+DCP it
-    holds, on every row, the largest shard any DCP rank has of the row's
-    whole request, identical on every PCP rank, so the sparse backends pad
-    their KV gather to it."""
-
-    positions: torch.Tensor | None = None
-    """(num_actual_tokens,) token positions.  Optional; set when the caller
-    has positions available so that builders can pre-compute position-dependent
-    sparse metadata for DeepSeek V4 C128A layers."""
-
-    is_prefilling: torch.Tensor | None = None
-    """(batch_size,) bool tensor: True if request is still in prefill phase
-    (num_computed_tokens < num_prompt_tokens). Used by some backends to
-    distinguish actual decodes from short extends."""
-
-    seq_lens_cpu_upper_bound: torch.Tensor | None = None
-    """(batch_size,) CPU upper bound on seq_lens. Precise for prefill rows
-    and for all rows outside async spec decode; optimistic for async-spec
-    decode rows (assumes every draft was accepted). Not safe for kernels
-    that need exact per-row context lengths on decode rows."""
-
-    req_idx: np.ndarray | None = None
-    """(batch_size,) index of each row's request in the runner's request
-    table. Rows of one request are adjacent, so equal neighbours are PCP
-    chunks sharing one KV context."""
-
-    mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None
-    """PrefixLM bidirectional ranges for multimodal tokens. Maps
-    request index to list of (start, end) token position ranges
-    where bidirectional attention should apply. None for text-only
-    batches or non-PrefixLM models. A request's ranges must not overlap."""
-
-    rswa_prefix_lens: torch.Tensor | None = None
-    """(batch_size,) per-request prefix length (prompt/image token count) for
-    Reference Sliding Window Attention (R-SWA). Tokens with logical index below
-    this stay globally visible; later (generated) tokens additionally see a
-    fixed sliding window. None disables R-SWA. The attention backend copies this
-    into its own persistent buffer and reads `rswa_window` from model config."""
-
-    mamba_prefill_checkpoints: dict[int, tuple[int, int]] | None = None
-    """Sparse `row_idx -> (checkpoint_offset, checkpoint_block_id)` map for
-    this KV cache group, planned by the scheduler. `None` when no row exports
-    a checkpoint."""
+    # WARNING: Deprecated fields. Will be removed in a future release (v0.15.0)
+    _seq_lens_cpu: torch.Tensor | None = None
+    _num_computed_tokens_cpu: torch.Tensor | None = None
 
     _num_computed_tokens_cache: torch.Tensor | None = None
-    _token_to_req_indices_cache: torch.Tensor | None = None
 
     def batch_size(self) -> int:
         return self.seq_lens.shape[0]
 
+    def naive_query_lens(self) -> torch.Tensor:
+        """Naive because it assumes that query ends where the next query starts."""
+        return self.query_start_loc[1:] - self.query_start_loc[:-1]
+
     def replace(self, **kwargs) -> "CommonAttentionMetadata":
         return replace(self, **kwargs)
+
+    @property
+    @deprecated(
+        """
+    Prefer using device seq_lens directly to avoid implicit H<>D sync.
+    If a CPU copy is needed, use `seq_lens.cpu()` instead.
+    Will be removed in a future release, please migrate as soon as possible.
+    """
+    )
+    def seq_lens_cpu(self) -> torch.Tensor:
+        if self._seq_lens_cpu is None:
+            self._seq_lens_cpu = self.seq_lens.to("cpu")
+        return self._seq_lens_cpu
+
+    @property
+    @deprecated(
+        """
+    Prefer using device seq_lens directly to avoid implicit H<>D sync which breaks full
+    async scheduling. If a CPU copy is needed, it can be derived from 
+    query_start_loc_cpu and seq_lens.
+    Will be removed in a future release, please migrate as soon as possible.
+    """
+    )
+    def num_computed_tokens_cpu(self) -> torch.Tensor:
+        if self._num_computed_tokens_cpu is None:
+            query_seq_lens = (
+                self.query_start_loc_cpu[1:] - self.query_start_loc_cpu[:-1]
+            )
+            self._num_computed_tokens_cpu = self.seq_lens_cpu - query_seq_lens
+        return self._num_computed_tokens_cpu
 
     def compute_num_computed_tokens(self) -> torch.Tensor:
         """Compute num_computed_tokens on device (seq_lens - query_lens)."""
@@ -517,35 +379,44 @@ class CommonAttentionMetadata:
             self._num_computed_tokens_cache = self.seq_lens - query_lens
         return self._num_computed_tokens_cache
 
-    def token_to_req_indices(self, buffer: torch.Tensor) -> torch.Tensor:
-        """Build or reuse the per-token request index mapping."""
-        num_tokens = self.num_actual_tokens
-        if self._token_to_req_indices_cache is not None:
-            assert self._token_to_req_indices_cache.device == buffer.device
-            assert self._token_to_req_indices_cache.dtype == torch.int32
-            assert self._token_to_req_indices_cache.shape[0] >= num_tokens
-            return self._token_to_req_indices_cache[:num_tokens]
-
-        # Built from the device query_start_loc: adaptive verification decides the
-        # per-request draft split on device, so the CPU copy carries the right total
-        # but not the right per-request boundaries. Padding requests have a query
-        # length of zero and are skipped by the device boundary search.
-        num_mapped_tokens = int(self.query_start_loc_cpu[-1])
-        from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
-
-        num_output_tokens = max(num_mapped_tokens, num_tokens)
-        assert buffer.shape[0] >= num_output_tokens
-        self._token_to_req_indices_cache = compute_token_to_req_indices(
-            self.query_start_loc, buffer, num_mapped_tokens, num_output_tokens
+    # TODO(lucas): remove once we have FULL-CG spec-decode support
+    def unpadded(
+        self, num_actual_tokens: int, num_actual_reqs: int
+    ) -> "CommonAttentionMetadata":
+        maybe_slice_reqs = lambda x: x[:num_actual_reqs] if x is not None else None
+        return CommonAttentionMetadata(
+            query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
+            query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
+            seq_lens=self.seq_lens[:num_actual_reqs],
+            _seq_lens_cpu=self._seq_lens_cpu[:num_actual_reqs]
+            if self._seq_lens_cpu is not None
+            else None,
+            _num_computed_tokens_cpu=self._num_computed_tokens_cpu[:num_actual_reqs]
+            if self._num_computed_tokens_cpu is not None
+            else None,
+            num_reqs=num_actual_reqs,
+            num_actual_tokens=num_actual_tokens,
+            max_query_len=self.max_query_len,
+            max_seq_len=self.max_seq_len,
+            block_table_tensor=self.block_table_tensor[:num_actual_reqs],
+            slot_mapping=self.slot_mapping[:num_actual_tokens],
+            causal=self.causal,
+            logits_indices_padded=self.logits_indices_padded,
+            num_logits_indices=self.num_logits_indices,
+            encoder_seq_lens=maybe_slice_reqs(self.encoder_seq_lens),
+            encoder_seq_lens_cpu=maybe_slice_reqs(self.encoder_seq_lens_cpu),
+            dcp_local_seq_lens=maybe_slice_reqs(self.dcp_local_seq_lens),
+            dcp_local_seq_lens_cpu=maybe_slice_reqs(self.dcp_local_seq_lens_cpu),
         )
-        return self._token_to_req_indices_cache[:num_tokens]
 
 
 M = TypeVar("M")
 
 
 class AttentionCGSupport(Enum):
-    """Constants for the cudagraph support of the attention backend"""
+    """Constants for the cudagraph support of the attention backend
+    Here we do not consider the cascade attention, as currently
+    it is never cudagraph supported."""
 
     ALWAYS = 3
     """Cudagraph always supported; supports mixed-prefill-decode"""
@@ -559,27 +430,6 @@ class AttentionCGSupport(Enum):
     """NO cudagraph support"""
 
 
-def max_decode_query_len(vllm_config: "VllmConfig") -> int:
-    """Widest request a spec-as-decode builder treats as a decode.
-
-    This is the widest per-request query any forward pass builds: a verification
-    request (1 + num_speculative_tokens) plus the drafter's extra slots, e.g. the
-    standalone draft model's correction token. The reorder threshold and the code
-    that mirrors the builders' decode/prefill split all read this, so they cannot
-    drift apart.
-    """
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    if speculative_config is None or speculative_config.num_speculative_tokens is None:
-        return 1
-    # Account for additional drafting slots that some speculators append to the
-    # query.
-    return (
-        1
-        + speculative_config.num_speculative_tokens
-        + speculative_config.max_num_new_slots_for_drafting
-    )
-
-
 class AttentionMetadataBuilder(ABC, Generic[M]):
     # Does this backend/builder support CUDA Graphs for attention (default: no).
     # Do not access directly. Call get_cudagraph_support() instead.
@@ -591,19 +441,11 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
     # Does this backend/builder support updating the block table in existing
     # metadata
     supports_update_block_table: bool = False
-    # Whether the builder constructor requires the block-table width.
-    requires_block_table_width: ClassVar[bool] = False
-    # Whether update_draft_decode_metadata() can regenerate all decode metadata
-    # from persistent device buffers with capture-safe ops only. Lets a
-    # speculator record the refresh inside its draft decode CUDA graph, so no
-    # eager build() is needed between steps or between the batches that replay
-    # it, whether the graph holds one draft forward or a multi-step loop.
-    supports_draft_decode_metadata_update: bool = False
 
     @abstractmethod
     def __init__(
         self,
-        kv_cache_spec: "KVCacheSpec",
+        kv_cache_spec: "AttentionSpec",
         layer_names: list[str],
         vllm_config: "VllmConfig",
         device: torch.device,
@@ -617,34 +459,10 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
     def get_cudagraph_support(
         cls: type["AttentionMetadataBuilder"],
         vllm_config: "VllmConfig",
-        kv_cache_spec: "KVCacheSpec",
+        kv_cache_spec: "AttentionSpec",
     ) -> AttentionCGSupport:
         """Get the cudagraph support level of this builder class."""
         return cls._cudagraph_support
-
-    @classmethod
-    def get_varlen_cudagraph_max_query_len(
-        cls: type["AttentionMetadataBuilder"],
-        vllm_config: "VllmConfig",
-        kv_cache_spec: "KVCacheSpec",
-    ) -> int | None:
-        """Get the largest per-request query length L of the variable-length
-        decode batches a FULL cudagraph of this builder class can replay.
-
-        The graph must replay any decode batch in which every real request has
-        between 1 and L query tokens and every padding request has 0. Lengths
-        come from the device query_start_loc; host metadata carries only the
-        token count and an upper bound on the per-request length. Batches with
-        a prefill never replay these graphs. Whether host metadata may
-        understate device query lengths at all is a separate backend question;
-        see supports_device_cpu_query_lens_mismatch().
-
-        Returns:
-            L, or None for builders reporting ALWAYS, which replay any batch,
-            and for builders that cannot replay variable-length batches.
-
-        """
-        return None
 
     def _init_reorder_batch_threshold(
         self,
@@ -662,22 +480,21 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
                 speculative_config is not None
                 and speculative_config.num_speculative_tokens is not None
             ):
+                max_num_queries_for_spec = (
+                    1
+                    + (2 if speculative_config.parallel_drafting else 1)
+                    * speculative_config.num_speculative_tokens
+                )
                 self.reorder_batch_threshold = max(
                     self.reorder_batch_threshold,
-                    max_decode_query_len(self.vllm_config),
+                    max_num_queries_for_spec,
                 )
 
         if (
             self.vllm_config.parallel_config.decode_context_parallel_size > 1
             and not supports_dcp_with_varlen
         ):
-            # Non-attention specs default to dcp_sharded=False, hence the type check.
-            is_dcp_replicated_cache = (
-                isinstance(self.kv_cache_spec, AttentionSpec)
-                and not self.kv_cache_spec.dcp_sharded
-            )
-            if not is_dcp_replicated_cache:
-                self.reorder_batch_threshold = 1
+            self.reorder_batch_threshold = 1
 
     @abstractmethod
     def build(
@@ -686,17 +503,16 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> M:
-        """Central method that builds attention metadata.
+        """
+        Central method that builds attention metadata.
         Some builders (MLA) require reorder_batch to be called prior to build.
 
         Args:
-            common_prefix_len: Deprecated and always 0. Kept for compatibility
-                with out-of-tree builders.
+            common_prefix_len: The length of the common prefix of the batch.
             common_attn_metadata: The common attention metadata.
             fast_build: The meta-data will prioritize speed of building over
                 then speed at execution. Can be used for spec-decode where the
                 result of a build call may only be used for few layers/iters.
-
         """
         raise NotImplementedError
 
@@ -706,7 +522,8 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
         blk_table: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> M:
-        """Update the block table for the attention metadata.
+        """
+        Update the block table for the attention metadata.
         Faster when theres multiple kv-cache groups that create virtually the
         same metadata but just with different block tables.
 
@@ -717,7 +534,8 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ) -> M:
-        """Build attention metadata for CUDA graph capture. Uses build by default.
+        """
+        Build attention metadata for CUDA graph capture. Uses build by default.
         Subclasses that override this method should call self.build or
         super().build_for_cudagraph_capture.
         """
@@ -725,23 +543,47 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
             common_prefix_len=0, common_attn_metadata=common_attn_metadata
         )
 
-    def update_draft_decode_metadata(self, metadata: M) -> None:
-        """Update draft decode metadata in place.
-
-        Speculators can record this call inside their draft decode CUDA graphs,
-        so it runs once at capture and never again in Python. Implementations
-        must emit only capture-safe operations and write results into persistent
-        tensors that `metadata` already references.
+    def build_for_drafting(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        draft_index: int,
+    ) -> M:
         """
-        raise NotImplementedError
+        Build attention metadata for draft model. Uses build by default.
+
+        Args:
+            common_attn_metadata: The common attention metadata.
+            draft_index: The index of the current draft operation.
+                When speculating a chain of tokens, this index refers to the
+                draft attempt for the i-th token.
+                For tree-based attention, this index instead refers to the
+                draft attempt for the i-th level in the tree of tokens.
+        """
+        return self.build(
+            common_prefix_len=0,
+            common_attn_metadata=common_attn_metadata,
+            fast_build=True,
+        )
+
+    def use_cascade_attention(
+        self,
+        common_prefix_len: int,
+        query_lens: np.ndarray,
+        num_query_heads: int,
+        num_kv_heads: int,
+        use_alibi: bool,
+        use_sliding_window: bool,
+        use_local_attention: bool,
+        num_sms: int,
+        dcp_world_size: int,
+    ) -> bool:
+        return False
 
 
 class AttentionLayer(Protocol):
     _q_scale: torch.Tensor
     _k_scale: torch.Tensor
-    _k_scale_cpu: torch.Tensor
     _v_scale: torch.Tensor
-    _v_scale_cpu: torch.Tensor
     _q_scale_float: float
     _k_scale_float: float
     _v_scale_float: float
@@ -765,15 +607,6 @@ class AttentionImplBase(ABC, Generic[T]):
     method - subclasses define their own forward interfaces.
     """
 
-    # Whether this impl uses a sparse (top-k) attention path. Used by MLA to
-    # route between the dense-MHA prefill and sparse-MQA paths.
-    is_sparse: ClassVar[bool] = False
-
-    # Whether this impl provides a dense-MHA prefill path (forward_mha). Sparse
-    # impls without one run the top-k MQA path for all requests. Impls may
-    # override it per instance, depending on the kv-cache layout.
-    supports_dense_mha_prefill: bool = True
-
     # Required attributes that all impls should have
     num_heads: int
     head_size: int
@@ -783,21 +616,8 @@ class AttentionImplBase(ABC, Generic[T]):
     # Some features like decode context parallelism require the softmax lse.
     can_return_lse_for_decode: bool = False
 
-    # Base of the logarithm used by this backend when returning softmax lse.
-    # True  => natural log (lse = ln(sum(exp(qk))))
-    #          -- e.g. Triton MLA, FlashAttention, FlashMLA, Cutlass MLA
-    # False => base 2      (lse = log2(sum(exp(qk))))
-    #          -- e.g. FlashInfer trtllm-gen MLA
-    # The DCP combine kernel (cp_lse_ag_out_rs / dcp_a2a_lse_reduce in
-    # vllm/v1/attention/ops/dcp.py) branches on this via its IS_BASE_E
-    # constexpr; getting it wrong silently corrupts the cross-shard
-    # softmax denominator.
-    lse_base_on_e: bool = True
-
     # Whether the attention impl supports Prefill Context Parallelism.
     supports_pcp: bool = False
-    # Whether the attention impl supports Decode Context Parallelism.
-    supports_dcp: bool = False
     # Whether the attention impl(or ops) supports MTP
     # when cp_kv_cache_interleave_size > 1
     supports_mtp_with_cp_non_trivial_interleave_size: bool = False
@@ -815,8 +635,7 @@ class AttentionImplBase(ABC, Generic[T]):
     # TODO add support to more backends:
     # https://github.com/vllm-project/vllm/issues/25584
     supports_quant_query_input: bool = False
-    # Also pass the original query when this backend needs both representations.
-    requires_unquantized_query: bool = False
+    supports_per_head_quant_scales: bool = False
 
     dcp_world_size: int
     dcp_rank: int
@@ -830,24 +649,25 @@ class AttentionImplBase(ABC, Generic[T]):
     def __new__(cls, *args, **kwargs):
         # use __new__ so that all subclasses will call this
         self = super().__new__(cls)
-        from vllm.config import get_current_vllm_config_or_none
-        from vllm.distributed.parallel_state import get_dcp_world_size_and_rank
+        try:
+            from vllm.distributed.parallel_state import get_dcp_group
 
-        # Replicated drafts run at DCP=1 inside a DCP target's process group.
-        config = get_current_vllm_config_or_none()
-        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
-            config is None or config.parallel_config.decode_context_parallel_size > 1
-        )
+            self.dcp_world_size = get_dcp_group().world_size
+            self.dcp_rank = get_dcp_group().rank_in_group
+        except (AssertionError, ImportError):
+            # DCP might not be initialized in testing or not available in backport
+            self.dcp_world_size = 1
+            self.dcp_rank = 0
         try:
             from vllm.distributed.parallel_state import get_pcp_group
 
             self.pcp_world_size = get_pcp_group().world_size
             self.pcp_rank = get_pcp_group().rank_in_group
-        except AssertionError:
+        except (AssertionError, ImportError):
             self.pcp_world_size = 1
             self.pcp_rank = 0
-        self.total_cp_world_size = self.dcp_world_size
-        self.total_cp_rank = self.dcp_rank
+        self.total_cp_world_size = self.pcp_world_size * self.dcp_world_size
+        self.total_cp_rank = self.pcp_rank * self.dcp_world_size + self.dcp_rank
 
         self.need_to_return_lse_for_decode = (
             self.dcp_world_size > 1 and self.can_return_lse_for_decode
@@ -857,22 +677,9 @@ class AttentionImplBase(ABC, Generic[T]):
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         pass
 
-    def get_impl_variants(self) -> tuple["AttentionImplBase", ...]:
-        return (self,)
-
-    def prepare_for_batch(self, attn_metadata: T | None) -> None:
-        """Prepare implementation-specific state for the current batch."""
-
 
 class AttentionImpl(AttentionImplBase[T], Generic[T]):
     """Standard attention implementation with forward method."""
-
-    kv_cache_dtype: str
-
-    @property
-    def kv_quant_mode(self) -> "KVQuantMode":
-        """Return the KV cache quantization mode for this layer."""
-        return get_kv_quant_mode(self.kv_cache_dtype)
 
     @abstractmethod
     def __init__(
@@ -899,141 +706,26 @@ class AttentionImpl(AttentionImplBase[T], Generic[T]):
         value: torch.Tensor,
         kv_cache: torch.Tensor,
         attn_metadata: T,
-        output: torch.Tensor,
+        output: torch.Tensor | None = None,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         raise NotImplementedError
 
-    def fused_output_quant_supported(self, quant_key: "QuantKey") -> bool:
-        """Does this attention implementation support fused output quantization.
+    def fused_output_quant_supported(self, quant_key: "QuantKey"):
+        """
+        Does this attention implementation support fused output quantization.
         This is used by the AttnFusionPass to only fuse output quantization
         onto implementations that support it.
 
-        Args:
-            quant_key: QuantKey object that describes the quantization op
-
-        Returns:
-            is fusion supported for this type of quantization
-
+        :param quant_key: QuantKey object that describes the quantization op
+        :return: is fusion supported for this type of quantization
         """
         return False
-
-    def fused_qk_norm_rope_kvcache_supported(self):
-        """Does this attention implementation support fused QKNorm+RoPE+KVCache fusion.
-        This is used by the QkNormRopeKvCachePattern to only fuse the QKNorm ops
-        with the RoPE ops and the KV cache update for implementations that support it.
-        """
-        return False
-
-    def fused_qk_norm_mrope_kvcache_supported(self):
-        """Whether this implementation supports fused QKNorm+MRoPE+KVCache."""
-        return False
-
-    def fused_v_norm_kvcache_supported(self):
-        """Whether the QKNorm+RoPE+KVCache fusion may also apply a weightless
-        V-norm (e.g. Gemma4) on the KV-cache write. The fused graph keeps
-        un-normed V, so only implementations that read V solely from the KV
-        cache may return True.
-        """
-        return False
-
-    def set_interleaved_v_cache(self):
-        """Opt this implementation into the interleaved V-cache layout for all of
-        its cache writers and readers. QkNormRopeKvCacheFusionPass calls this
-        for every eligible layer when it is constructed, i.e. before any KV
-        cache is written, so fused and unfused paths stay consistent whether or
-        not the pattern matches. Default is a no-op; backends whose kernels
-        read an interleaved V-cache under this fusion (e.g. ROCM_ATTN) override.
-        """
-        return False
-
-    def fused_rope_kvcache_supported(self):
-        """Does this attention implementation support RoPE+KVCache fusion.
-        This is used by the RopeKVCacheFusionPass to only fuse the RoPE ops
-        with the KV cache update for implementations that support it.
-        """
-        return False
-
-    def do_qk_norm_rope_kvcache_update(
-        self,
-        layer: AttentionLayer,
-        qkv: torch.Tensor,
-        q_out: torch.Tensor,
-        k_out: torch.Tensor,
-        positions: torch.Tensor,
-        q_weight: torch.Tensor,
-        k_weight: torch.Tensor,
-        rms_norm_eps: float,
-        cos_sin_cache: torch.Tensor,
-        is_neox: bool,
-        kv_cache: torch.Tensor,
-        layer_slot_mapping: torch.Tensor,
-        q_out_fp8: torch.Tensor | None = None,
-        q_scale: torch.Tensor | None = None,
-        v_norm: bool = False,
-    ):
-        """If `fused_qk_norm_rope_kvcache_supported` returns True, this method
-        will be called by the fused custom op. Applies QK-norm + RoPE and
-        writes K/V to the KV cache. Results are written to the pre-allocated
-        q_out and k_out tensors, and to q_out_fp8 (Q statically quantized by
-        q_scale) when set; V is split from QKV at the graph level.
-        With v_norm, V is weightless-RMS-normed before the KV-cache write
-        (only called when `fused_v_norm_kvcache_supported` returns True).
-        """
-        raise NotImplementedError
-
-    def do_qk_norm_mrope_kvcache_update(
-        self,
-        layer: AttentionLayer,
-        qkv: torch.Tensor,
-        q_out: torch.Tensor,
-        positions: torch.Tensor,
-        q_weight: torch.Tensor,
-        k_weight: torch.Tensor,
-        rms_norm_eps: float,
-        cos_sin_cache: torch.Tensor,
-        is_neox: bool,
-        mrope_section: tuple[int, int, int],
-        is_interleaved: bool,
-        rotary_dim: int,
-        kv_cache: torch.Tensor,
-        layer_slot_mapping: torch.Tensor,
-    ):
-        """Apply QK-norm and MRoPE, then write K/V to the cache."""
-        raise NotImplementedError
-
-    def do_rope_and_kv_cache_update(
-        self,
-        layer: AttentionLayer,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        positions: torch.Tensor,
-        cos_sin_cache: torch.Tensor,
-        is_neox: bool,
-        kv_cache: torch.Tensor,
-        layer_slot_mapping: torch.Tensor,
-        query_out: torch.Tensor | None = None,
-        key_out: torch.Tensor | None = None,
-    ):
-        """If `fused_rope_kvcache_supported` returns True, this method will be called
-        by torch.ops.vllm.fused_rope_and_unified_kv_cache_update
-        to perform the RoPE and KV cache update. The rotated q/k go to
-        `query_out`/`key_out` when given, else RoPE is applied in place. Overrides
-        without these arguments still work: the caller passes them copies.
-        """
-        raise NotImplementedError
 
 
 class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     """MLA attention implementation with forward_mqa and forward_mha methods."""
-
-    supports_pcp: bool = True
-    use_shardq: bool = False
-
-    def get_fp8_ds_mla_row_bytes(self) -> int:
-        return 656
 
     @abstractmethod
     def __init__(
@@ -1061,6 +753,7 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     ) -> None:
         raise NotImplementedError
 
+    @abstractmethod
     def forward_mha(
         self,
         q: torch.Tensor,
@@ -1070,7 +763,6 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
         attn_metadata: T,
         k_scale: torch.Tensor,
         output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
     ) -> None:
         """MHA-style prefill forward pass."""
         raise NotImplementedError
@@ -1086,52 +778,54 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
         """MQA-style decode forward pass."""
         raise NotImplementedError
 
-    def reserve_workspace(self) -> None:
-        """Called in the memory profiling run to claim persistent workspace
-        that is otherwise reserved after profiling."""
-        return
 
-    def decode_query_padded_num_heads(self, attn_metadata: T) -> int | None:
-        """Head count forward_mqa pads this step's query to by repeating each
-        head, so the caller may hand it the padded query directly; None when
-        forward_mqa needs the unpadded query."""
-        return None
+class SparseMLAAttentionImpl(AttentionImplBase[T], Generic[T]):
+    """Sparse MLA attention implementation with only forward_mqa method.
 
-    def fused_output_quant_supported(self, quant_key: "QuantKey"):
-        """Does this attention implementation support fused output quantization.
-        Since MLA quantization is done manually in forward_impl (common code),
-        all MLA backends support it by default.
-        """
-        return quant_key in (
-            kFp8StaticTensorSym,
-            kNvfp4Dynamic,
-            kFp8Dynamic128Sym,
-            kFp8Dynamic64Sym,
-        )
+    Sparse MLA implementations only support decode (MQA-style) attention.
+    They do not support prefill (MHA-style) attention.
+    """
 
-    def do_kv_cache_update(
+    @abstractmethod
+    def __init__(
         self,
-        kv_c_normed: torch.Tensor,
-        k_pe: torch.Tensor,
-        kv_cache: torch.Tensor,
-        slot_mapping: torch.Tensor,
+        num_heads: int,
+        head_size: int,
+        scale: float,
+        num_kv_heads: int,
+        alibi_slopes: list[float] | None,
+        sliding_window: int | None,
         kv_cache_dtype: str,
-        k_scale: torch.Tensor,
-        skip_scale: bool = False,
+        logits_soft_cap: float | None,
+        attn_type: str,
+        kv_sharing_target_layer_name: str | None,
+        # MLA Specific Arguments
+        q_lora_rank: int | None,
+        kv_lora_rank: int,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        qk_head_dim: int,
+        v_head_dim: int,
+        kv_b_proj: "ColumnParallelLinear",
+        indexer: object | None = None,
+        q_pad_num_heads: int | None = None,
     ) -> None:
-        if kv_cache.numel() == 0:
-            return
-        from vllm import _custom_ops as ops
+        raise NotImplementedError
 
-        ops.concat_and_cache_mla(
-            kv_c_normed,
-            k_pe.squeeze(1),
-            kv_cache,
-            slot_mapping.flatten(),
-            kv_cache_dtype=kv_cache_dtype,
-            scale=k_scale,
-            skip_scale=skip_scale,
-        )
+    @abstractmethod
+    def forward_mqa(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: T,
+        layer: AttentionLayer,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """MQA-style decode forward pass."""
+        raise NotImplementedError
+
+
+def is_quantized_kv_cache(kv_cache_dtype: str) -> bool:
+    return kv_cache_dtype.startswith("fp8")
 
 
 def subclass_attention_backend(
@@ -1139,9 +833,13 @@ def subclass_attention_backend(
     attention_backend_cls: type[AttentionBackend],
     builder_cls: type[AttentionMetadataBuilder[M]],
 ) -> type[AttentionBackend]:
-    """Return a new subclass where `get_builder_cls` returns `builder_cls`."""
-    return subclass_attention_backend_with_overrides(
-        name_prefix, attention_backend_cls, {"get_builder_cls": lambda: builder_cls}
+    """
+    Return a new subclass where `get_builder_cls` returns `builder_cls`.
+    """
+    name: str = name_prefix + attention_backend_cls.__name__  # type: ignore
+
+    return type(
+        name, (attention_backend_cls,), {"get_builder_cls": lambda: builder_cls}
     )
 
 
@@ -1150,12 +848,5 @@ def subclass_attention_backend_with_overrides(
     attention_backend_cls: type[AttentionBackend],
     overrides: dict[str, Any],
 ) -> type[AttentionBackend]:
-    name: str = name_prefix + attention_backend_cls.__name__
-    # Keep the identity of the underlying class: attention groups are keyed by
-    # `full_cls_name()`, so two backends of the same name from different
-    # modules must not share one group.
-    identity = {
-        "__module__": attention_backend_cls.__module__,
-        "__qualname__": name_prefix + attention_backend_cls.__qualname__,
-    }
-    return type(name, (attention_backend_cls,), {**identity, **overrides})
+    name: str = name_prefix + attention_backend_cls.__name__  # type: ignore
+    return type(name, (attention_backend_cls,), overrides)

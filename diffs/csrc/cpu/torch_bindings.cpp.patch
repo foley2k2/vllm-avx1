@@ -1,0 +1,31 @@
+diff --git a/csrc/cpu/torch_bindings.cpp b/csrc/cpu/torch_bindings.cpp
+index 108adb225b..242f3f37cb 100644
+--- a/csrc/cpu/torch_bindings.cpp
++++ b/csrc/cpu/torch_bindings.cpp
+@@ -441,7 +441,7 @@ void cpu_topk_topp_sampling(torch::Tensor& logits, const torch::Tensor& k,
+                             const torch::Tensor& p);
+ #endif
+ 
+-#if defined(__AVX512F__) || defined(__AVX2__)
++#if defined(__AVX512F__) || defined(__AVX2__) || !defined(__x86_64__)
+ void cpu_topk_topp_exact(torch::Tensor& logits,
+                          const std::optional<torch::Tensor>& k,
+                          const std::optional<torch::Tensor>& p);
+@@ -665,7 +665,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
+   ops.impl("rotary_embedding", torch::kCPU, &rotary_embedding);
+ 
+   // Quantization
+-#if defined(__AVX512F__) || defined(__AVX2__) ||                               \
++#if defined(__AVX512F__) || defined(__AVX2__) || !defined(__x86_64__) ||                               \
+     (defined(__aarch64__) && !defined(__APPLE__)) || defined(__powerpc64__) || \
+     defined(__riscv_v) || defined(__s390x__)
+   // Helper function to release oneDNN handlers
+@@ -1187,7 +1187,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
+   ops.impl("cpu_topk_topp_sampling", torch::kCPU, &cpu_topk_topp_sampling);
+ #endif
+ 
+-#if defined(__AVX512F__) || defined(__AVX2__)
++#if defined(__AVX512F__) || defined(__AVX2__) || !defined(__x86_64__)
+   ops.def("cpu_topk_topp_exact(Tensor! logits, Tensor? k, Tensor? p) -> ()");
+   ops.impl("cpu_topk_topp_exact", torch::kCPU, &cpu_topk_topp_exact);
+ #endif

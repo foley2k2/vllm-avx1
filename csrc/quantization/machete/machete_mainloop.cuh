@@ -17,9 +17,8 @@
 // before feeding them into the tensor cores in registers, we need the weight
 // matrix to be A. To achieve this we compute the transpose of Y = XW^t as
 // Y^t = W^tX^t. This is mostly done outside of this file in
-// csrc/quantization/machete/machete_mm_kernel.cuh, but this why
-// A is the quantized/narrow type and has the prepacked layout despite the API
-// being:
+// csrc/quantization/machete/machete_mm_kernel.cuh, but this why A is the
+// quantized/narrow type and has the prepacked layout despite the API being:
 //   B_prepacked = machete_prepack_B(B)
 //   Y = machete_mm(A, B_prepacked)
 //
@@ -39,6 +38,7 @@
 #include "cute/atom/mma_atom.hpp"
 #include "cute/atom/copy_traits_sm90_tma.hpp"
 #include "cute/algorithm/gemm.hpp"
+#include "cute/tensor_predicate.hpp"
 #include "cute/numeric/arithmetic_tuple.hpp"
 #include "cutlass/pipeline/pipeline.hpp"
 #include "cutlass/transform/collective/sm90_wgmma_transpose.hpp"
@@ -155,7 +155,6 @@ struct MacheteCollectiveMma {
   struct DispatchPolicy {
     constexpr static int Stages = PipelineStages;
     using ClusterShape = ClusterShape_MNK;
-    using ArchTag = arch::Sm90;
     using Schedule = KernelScheduleType;
   };
 
@@ -619,7 +618,7 @@ struct MacheteCollectiveMma {
 
   // Same as upstream, should be kept the same when possible, not formatted for
   // easier comparison
-  //   with `SwapAB ? N : M -> M` since we don't support SwapAB
+  //   with `SwapAB ? N : M -> M` since we dont support SwapAB
   // clang-format off
   template<class ProblemShape>
   static bool
@@ -1004,7 +1003,7 @@ struct MacheteCollectiveMma {
     static constexpr int A_CPY_VEC =
         decltype(max_common_vector(tCsA, tCrA_load)){};
 
-    static constexpr int CONVERSION_WIDTH =
+    static constexpr int COVERSION_WIDTH =
         std::min(A_CPY_VEC, int(size<0>(tCrA_mma)));
 
     auto load_A_to_registers = [&](int read_stage) {
@@ -1027,8 +1026,8 @@ struct MacheteCollectiveMma {
     // PIPELINED MAIN LOOP
     //
 
-    auto convert_A = [&, a_vec = Int<CONVERSION_WIDTH>{}](int k_block,
-                                                          int read_stage) {
+    auto convert_A = [&, a_vec = Int<COVERSION_WIDTH>{}](int k_block,
+                                                         int read_stage) {
       load_extra_info_to_registers(partitioned_extra_info,
                                    copy_partitions_extra_info, k_block,
                                    read_stage);

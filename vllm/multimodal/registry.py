@@ -1,67 +1,66 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import threading
-from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Optional, Protocol, TypeVar
 
+import torch.nn as nn
+from typing_extensions import deprecated
+
+from vllm.envs import VLLM_MM_INPUT_CACHE_GIB
+from vllm.inputs import InputProcessingContext
 from vllm.logger import init_logger
-from vllm.tokenizers import TokenizerLike, cached_tokenizer_from_config
+from vllm.transformers_utils.tokenizer import (AnyTokenizer,
+                                               cached_tokenizer_from_config)
+from vllm.utils import ClassRegistry
 
-from .processing import (
-    BaseDummyInputsBuilder,
-    BaseMultiModalProcessor,
-    BaseProcessingInfo,
-    InputProcessingContext,
-    TimingContext,
-)
+from .processing import (BaseMultiModalProcessor, BaseProcessingInfo,
+                         ProcessingCache)
+from .profiling import (BaseDummyInputsBuilder, DummyDecoderData,
+                        DummyEncoderData, MultiModalProfiler)
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, ObservabilityConfig
-    from vllm.model_executor.models.interfaces import SupportsMultiModal
+    from vllm.config import ModelConfig
 
 logger = init_logger(__name__)
 
-N = TypeVar("N", bound=type["SupportsMultiModal"])
+N = TypeVar("N", bound=type[nn.Module])
 _I = TypeVar("_I", bound=BaseProcessingInfo)
 _I_co = TypeVar("_I_co", bound=BaseProcessingInfo, covariant=True)
 
 
 class ProcessingInfoFactory(Protocol[_I_co]):
-    """Constructs a
-    [`BaseMultiModalProcessor`][vllm.multimodal.processing.BaseMultiModalProcessor]
-    instance from the context.
-    """
+    """Constructs a :class:`MultiModalProcessor` instance from the context."""
 
     def __call__(
         self,
         ctx: InputProcessingContext,
-    ) -> _I_co: ...
+    ) -> _I_co:
+        ...
 
 
-class DummyInputsBuilderFactory(Protocol[_I]):  # type: ignore[misc]
-    """Constructs a
-    [`BaseDummyInputsBuilder`][vllm.multimodal.processing.BaseDummyInputsBuilder]
-    instance from the context.
+class DummyInputsBuilderFactory(Protocol[_I]):
+    """
+    Constructs a :class:`BaseDummyInputsBuilder` instance from the context.
     """
 
-    def __call__(self, info: _I) -> BaseDummyInputsBuilder[_I]: ...
+    def __call__(self, info: _I) -> BaseDummyInputsBuilder[_I]:
+        ...
 
 
-class MultiModalProcessorFactory(Protocol[_I]):  # type: ignore[misc]
-    """Constructs a
-    [`BaseMultiModalProcessor`][vllm.multimodal.processing.BaseMultiModalProcessor]
-    instance from the context.
-    """
+class MultiModalProcessorFactory(Protocol[_I]):
+    """Constructs a :class:`MultiModalProcessor` instance from the context."""
 
     def __call__(
         self,
         info: _I,
         dummy_inputs: BaseDummyInputsBuilder[_I],
-    ) -> BaseMultiModalProcessor[_I]: ...
+        *,
+        cache: Optional[ProcessingCache] = None,
+    ) -> BaseMultiModalProcessor[_I]:
+        ...
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _ProcessorFactories(Generic[_I]):
     info: ProcessingInfoFactory[_I]
     processor: MultiModalProcessorFactory[_I]
@@ -70,14 +69,130 @@ class _ProcessorFactories(Generic[_I]):
     def build_processor(
         self,
         ctx: InputProcessingContext,
+        *,
+        cache: Optional[ProcessingCache] = None,
     ):
         info = self.info(ctx)
         dummy_inputs_builder = self.dummy_inputs(info)
-        return self.processor(info, dummy_inputs_builder)
+        return self.processor(info, dummy_inputs_builder, cache=cache)
 
 
 class MultiModalRegistry:
-    """A registry that dispatches data processing according to the model."""
+    """
+    A registry that dispatches data processing according to the model.
+    """
+
+    def __init__(self) -> None:
+        self._processor_factories = ClassRegistry[nn.Module,
+                                                  _ProcessorFactories]()
+
+        self._processing_cache = ProcessingCache(VLLM_MM_INPUT_CACHE_GIB)
+
+    @deprecated("Legacy input processor/mapper pipeline has been removed. "
+                "Please update your model runner to use "
+                "`seq_group_metadata.multi_modal_data` directly without "
+                "further processing.")
+    def create_input_mapper(self, model_config: "ModelConfig"):
+        return lambda data, mm_processor_kwargs: data
+
+    def get_max_tokens_per_item_by_modality(
+        self,
+        model_config: "ModelConfig",
+    ) -> Mapping[str, int]:
+        """
+        Get the maximum number of tokens per data item from each modality based 
+        on underlying model configuration.
+        """
+        if not model_config.is_multimodal_model:
+            return {}
+
+        processor = self.create_processor(model_config, disable_cache=True)
+        profiler = MultiModalProfiler(processor)
+
+        seq_len = model_config.max_model_len
+        mm_limits = self.get_mm_limits_per_prompt(model_config)
+
+        return profiler.get_mm_max_tokens(
+            seq_len,
+            {
+                modality: 1
+                for modality, limit in mm_limits.items() if limit > 0
+            },
+        )
+
+    def get_max_tokens_per_item_by_nonzero_modality(
+        self,
+        model_config: "ModelConfig",
+    ) -> Mapping[str, int]:
+        """
+        Get the maximum number of tokens per data item from each modality based
+        on underlying model configuration, excluding modalities that user 
+        explicitly disabled via `limit_mm_per_prompt`.
+
+        Note:
+            This is currently directly used only in V1 for profiling the memory 
+            usage of a model.
+        """
+        mm_limits = self.get_mm_limits_per_prompt(model_config)
+
+        return {
+            key: max_tokens_per_mm_item
+            for key, max_tokens_per_mm_item in
+            self.get_max_tokens_per_item_by_modality(model_config).items()
+            if mm_limits[key] > 0
+        }
+
+    def get_max_tokens_by_modality(
+        self,
+        model_config: "ModelConfig",
+    ) -> Mapping[str, int]:
+        """
+        Get the maximum number of tokens from each modality
+        for profiling the memory usage of a model.
+
+        See :meth:`MultiModalPlugin.get_max_multimodal_tokens` for more details.
+        """
+        mm_limits = self.get_mm_limits_per_prompt(model_config)
+
+        return {
+            key: mm_limits[key] * max_tokens_per_mm_item
+            for key, max_tokens_per_mm_item in
+            self.get_max_tokens_per_item_by_modality(model_config).items()
+        }
+
+    def get_max_multimodal_tokens(self, model_config: "ModelConfig") -> int:
+        """
+        Get the maximum number of multi-modal tokens
+        for profiling the memory usage of a model.
+
+        See :meth:`MultiModalPlugin.get_max_multimodal_tokens` for more details.
+        """
+        return sum(self.get_max_tokens_by_modality(model_config).values())
+
+    @deprecated("Legacy input processor/mapper pipeline has been removed. "
+                "Please update your model runner to use "
+                "`seq_group_metadata.multi_modal_data` directly without "
+                "further processing.")
+    def init_mm_limits_per_prompt(
+        self,
+        model_config: "ModelConfig",
+    ) -> None:
+        pass
+
+    def get_mm_limits_per_prompt(
+        self,
+        model_config: "ModelConfig",
+    ) -> Mapping[str, int]:
+        """
+        Get the maximum number of multi-modal input instances for each modality
+        that are allowed per prompt for a model class.
+        """
+        if not model_config.is_multimodal_model:
+            return {}
+
+        processor = self.create_processor(model_config, disable_cache=True)
+        profiler = MultiModalProfiler(processor)
+        return profiler.get_mm_limits()
 
     def register_processor(
         self,
@@ -86,23 +201,25 @@ class MultiModalRegistry:
         info: ProcessingInfoFactory[_I],
         dummy_inputs: DummyInputsBuilderFactory[_I],
     ):
-        """Register a multi-modal processor to a model class. The processor
+        """
+        Register a multi-modal processor to a model class. The processor
         is constructed lazily, hence a factory method should be passed.
 
         When the model receives multi-modal data, the provided function is
         invoked to transform the data into a dictionary of model inputs.
+
+        See also:
+            :ref:`mm-processing`
         """
 
         def wrapper(model_cls: N) -> N:
-            if "_processor_factory" in model_cls.__dict__:
+            if self._processor_factories.contains(model_cls, strict=True):
                 logger.warning(
                     "Model class %s already has a multi-modal processor "
                     "registered to %s. It is overwritten by the new one.",
-                    model_cls,
-                    self,
-                )
+                    model_cls, self)
 
-            model_cls._processor_factory = _ProcessorFactories(
+            self._processor_factories[model_cls] = _ProcessorFactories(
                 info=info,
                 dummy_inputs=dummy_inputs,
                 processor=processor,
@@ -112,99 +229,93 @@ class MultiModalRegistry:
 
         return wrapper
 
-    def _get_model_cls(self, model_config: "ModelConfig") -> "SupportsMultiModal":
+    def _get_model_cls(self, model_config: "ModelConfig"):
         # Avoid circular import
         from vllm.model_executor.model_loader import get_model_architecture
 
         model_cls, _ = get_model_architecture(model_config)
-        if not hasattr(model_cls, "_processor_factory"):
-            raise ValueError(
-                f"Model class {model_cls.__name__} has no registered "
-                "multimodal processor"
-            )
-        return cast("SupportsMultiModal", model_cls)
+        return model_cls
 
-    def requires_rust_frontend(self, model_config: "ModelConfig") -> bool:
-        """Whether the model's processor declares
-        `BaseMultiModalProcessor.requires_rust_frontend`. False when no
-        processor is registered, which the engine reports itself."""
-        # Avoid circular import
-        from vllm.model_executor.model_loader import get_model_architecture
-
-        model_cls, _ = get_model_architecture(model_config)
-        factories = getattr(model_cls, "_processor_factory", None)
-        if factories is None:
-            return False
-        return getattr(factories.processor, "requires_rust_frontend", False)
-
-    def _create_processing_ctx(
-        self,
-        model_config: "ModelConfig",
-        tokenizer: TokenizerLike | None = None,
-    ) -> InputProcessingContext:
-        if tokenizer is None:
-            tokenizer = cached_tokenizer_from_config(model_config)
-
-        return InputProcessingContext(model_config, tokenizer)
-
-    def _create_processing_info(
-        self,
-        model_config: "ModelConfig",
-        tokenizer: TokenizerLike | None = None,
-    ) -> BaseProcessingInfo:
-        model_cls = self._get_model_cls(model_config)
-        factories = model_cls._processor_factory
-        ctx = self._create_processing_ctx(model_config, tokenizer)
-        return factories.info(ctx)
-
-    def get_processing_info(self, model_config: "ModelConfig") -> BaseProcessingInfo:
-        return self._create_processing_info(model_config, tokenizer=None)
+    @deprecated("Legacy input processor/mapper pipeline has been removed. "
+                "Please update your model runner to use "
+                "`seq_group_metadata.multi_modal_data` directly without "
+                "further processing.")
+    def has_processor(self, model_config: "ModelConfig") -> bool:
+        return True
 
     def create_processor(
         self,
         model_config: "ModelConfig",
         *,
-        tokenizer: TokenizerLike | None = None,
+        tokenizer: Optional[AnyTokenizer] = None,
+        disable_cache: Optional[bool] = None,
     ) -> BaseMultiModalProcessor[BaseProcessingInfo]:
-        """Create a multi-modal processor for a specific model and tokenizer."""
+        """
+        Create a multi-modal processor for a specific model and tokenizer.
+
+        See also:
+            :ref:`mm-processing`
+        """
         if not model_config.is_multimodal_model:
-            model_name = model_config.served_model_name or model_config.model
-            raise ValueError(f"{model_name} is not a multimodal model")
+            raise ValueError(f"{model_config.model} is not a multimodal model")
+
+        if tokenizer is None:
+            tokenizer = cached_tokenizer_from_config(model_config)
+        if disable_cache is None:
+            disable_cache = model_config.disable_mm_preprocessor_cache
 
         model_cls = self._get_model_cls(model_config)
-        factories = model_cls._processor_factory
+        factories = self._processor_factories[model_cls]
 
-        ctx = self._create_processing_ctx(model_config, tokenizer)
+        ctx = InputProcessingContext(model_config, tokenizer)
+        cache = None if disable_cache else self._processing_cache
 
-        return factories.build_processor(ctx)
+        return factories.build_processor(ctx, cache=cache)
 
+    def get_decoder_dummy_data(
+        self,
+        model_config: "ModelConfig",
+        seq_len: int,
+        mm_counts: Optional[Mapping[str, int]] = None,
+    ) -> DummyDecoderData:
+        """
+        Create dummy data for profiling the memory usage of a model.
 
-class MultiModalTimingRegistry:
-    def __init__(self, observability_config: "ObservabilityConfig | None") -> None:
-        super().__init__()
+        The model is identified by ``model_config``.
+        """
+        processor = self.create_processor(model_config, disable_cache=True)
+        profiler = MultiModalProfiler(processor)
+        dummy_data = profiler.get_decoder_dummy_data(seq_len, mm_counts)
 
-        if observability_config and observability_config.enable_mm_processor_stats:
-            self._lock = threading.Lock()
-            self._ctx_by_request_id = defaultdict[str, TimingContext](TimingContext)
-            self._enabled = True
-        else:
-            self._enabled = False
+        # Having more tokens is over-conservative but otherwise fine
+        token_ids = dummy_data.prompt_token_ids
+        if len(token_ids) < seq_len:
+            raise AssertionError(
+                f"Expected at least {seq_len} dummy tokens for profiling, "
+                f"but found {len(token_ids)} tokens instead.")
 
-    def get(self, request_id: str) -> TimingContext:
-        if not self._enabled:
-            return TimingContext(enabled=False)
+        return dummy_data
 
-        with self._lock:
-            return self._ctx_by_request_id[request_id]
+    def get_encoder_dummy_data(
+        self,
+        model_config: "ModelConfig",
+        seq_len: int,
+        mm_counts: Optional[Mapping[str, int]] = None,
+    ) -> DummyEncoderData:
+        """
+        Create dummy data for profiling the memory usage of a model.
 
-    def stat(self) -> dict[str, dict[str, float]]:
-        if not self._enabled:
-            return {}
+        The model is identified by ``model_config``.
+        """
+        processor = self.create_processor(model_config, disable_cache=True)
+        profiler = MultiModalProfiler(processor)
+        dummy_data = profiler.get_encoder_dummy_data(seq_len, mm_counts)
 
-        with self._lock:
-            stats = {
-                req_id: ctx.get_stats_dict()
-                for req_id, ctx in self._ctx_by_request_id.items()
-            }
-            self._ctx_by_request_id.clear()
-            return stats
+        # Having more tokens is over-conservative but otherwise fine
+        token_ids = dummy_data.prompt_token_ids
+        if len(token_ids) < seq_len:
+            logger.warning_once(
+                f"Expected at least {seq_len} dummy encoder tokens for "
+                f"profiling, but found {len(token_ids)} tokens instead.")
+
+        return dummy_data

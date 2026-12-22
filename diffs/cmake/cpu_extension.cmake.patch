@@ -1,0 +1,38 @@
+diff --git a/cmake/cpu_extension.cmake b/cmake/cpu_extension.cmake
+index 73f077d555..cfdfd7c5d5 100644
+--- a/cmake/cpu_extension.cmake
++++ b/cmake/cpu_extension.cmake
+@@ -475,6 +475,12 @@ else()
+     add_compile_definitions(-DVLLM_NUMA_DISABLED)
+ endif()
+ 
++# Force scalar fallback for AVX-only CPUs (no AVX2)
++if(VLLM_FORCE_SCALAR)
++    message(STATUS "Forcing scalar fallback (AVX-only CPU)")
++    add_compile_definitions(VLLM_FORCE_SCALAR)
++endif()
++
+ # check if the pytorch wheel ships libopenblas.so.
+ set(VLLM_OPENBLAS_LIB "")
+ if (NOT ENABLE_X86_ISA)
+@@ -662,11 +668,15 @@ if (ENABLE_X86_ISA)
+         WITH_SOABI
+     )
+ 
+-    # For AMX kernels
+-    target_compile_definitions(_C PRIVATE "-DCPU_CAPABILITY_AMXBF16")
+-    if (AMX_FP8_SUPPORTED)
+-        target_compile_definitions(_C PRIVATE "-DCPU_CAPABILITY_AMXFP8")
+-        message(STATUS "AMX-FP8 (Diamond Rapids) enabled")
++    # For AMX kernels - only if not forcing scalar fallback
++    if (NOT VLLM_FORCE_SCALAR)
++        target_compile_definitions(_C PRIVATE "-DCPU_CAPABILITY_AMXBF16")
++        if (AMX_FP8_SUPPORTED)
++            target_compile_definitions(_C PRIVATE "-DCPU_CAPABILITY_AMXFP8")
++            message(STATUS "AMX-FP8 (Diamond Rapids) enabled")
++        endif()
++    else()
++        message(STATUS "Scalar fallback: skipping AMX capability definitions")
+     endif()
+ 
+     # For the sgl-kernels AVX10.2 fp8 quantize paths

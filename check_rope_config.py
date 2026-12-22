@@ -1,0 +1,10 @@
+import json, glob
+paths = glob.glob('/home/jarvis/.cache/huggingface/hub/models--InfiniCloud--Qwen3.5-9B-GPTQ-INT4-G128/snapshots/*/config.json')
+c = json.load(open(paths[0]))
+tc = c.get('text_config', c)
+print('rope_parameters:', json.dumps(tc.get('rope_parameters', tc.get('rope_scaling', 'NONE')), indent=2))
+print('rope_theta:', tc.get('rope_theta'))
+print('max_position_embeddings:', tc.get('max_position_embeddings'))
+print('partial_rotary_factor:', tc.get('partial_rotary_factor'))
+print('head_dim:', tc.get('head_dim'))
+print('linear attention keys:', [k for k in tc.keys() if 'linear' in k or 'attn' in k or 'rope' in k])

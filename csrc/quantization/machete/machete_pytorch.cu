@@ -2,21 +2,19 @@
 #include "machete_prepack_launcher.cuh"
 #include "core/scalar_type.hpp"
 
-#include <torch/csrc/stable/library.h>
-#include <torch/csrc/stable/tensor.h>
-#include <torch/headeronly/core/ScalarType.h>
+#include "core/registration.h"
 
 namespace machete {
 
 using namespace vllm;
 
 std::vector<std::string> supported_schedules(
-    torch::headeronly::ScalarType a_type, int64_t b_type_id,
-    std::optional<torch::headeronly::ScalarType> maybe_group_scales_type,
-    std::optional<torch::headeronly::ScalarType> maybe_group_zeros_type,
-    std::optional<torch::headeronly::ScalarType> maybe_channel_scales_type,
-    std::optional<torch::headeronly::ScalarType> maybe_token_scales_type,
-    std::optional<torch::headeronly::ScalarType> maybe_out_type) {
+    at::ScalarType a_type, int64_t b_type_id,
+    std::optional<at::ScalarType> maybe_group_scales_type,
+    std::optional<at::ScalarType> maybe_group_zeros_type,
+    std::optional<at::ScalarType> maybe_channel_scales_type,
+    std::optional<at::ScalarType> maybe_token_scales_type,
+    std::optional<at::ScalarType> maybe_out_type) {
   ScalarType const b_type = ScalarType::from_id(b_type_id);
   return supported_schedules_dispatch({
       .a_type = a_type,
@@ -29,16 +27,15 @@ std::vector<std::string> supported_schedules(
   });
 }
 
-torch::stable::Tensor mm(
-    torch::stable::Tensor const& A, torch::stable::Tensor const& B,
-    int64_t b_type_id,
-    std::optional<torch::headeronly::ScalarType> const& maybe_out_type,
-    std::optional<torch::stable::Tensor> const& maybe_group_scales,
-    std::optional<torch::stable::Tensor> const& maybe_group_zeros,
-    std::optional<int64_t> maybe_group_size,
-    std::optional<torch::stable::Tensor> const& maybe_channel_scales,
-    std::optional<torch::stable::Tensor> const& maybe_token_scales,
-    std::optional<std::string> maybe_schedule) {
+torch::Tensor mm(torch::Tensor const& A, torch::Tensor const& B,
+                 int64_t b_type_id,
+                 std::optional<at::ScalarType> const& maybe_out_type,
+                 std::optional<torch::Tensor> const& maybe_group_scales,
+                 std::optional<torch::Tensor> const& maybe_group_zeros,
+                 std::optional<int64_t> maybe_group_size,
+                 std::optional<torch::Tensor> const& maybe_channel_scales,
+                 std::optional<torch::Tensor> const& maybe_token_scales,
+                 std::optional<std::string> maybe_schedule) {
   ScalarType const b_type = ScalarType::from_id(b_type_id);
   return mm_dispatch({.A = A,
                       .B = B,
@@ -52,11 +49,9 @@ torch::stable::Tensor mm(
                       .maybe_schedule = maybe_schedule});
 }
 
-torch::stable::Tensor prepack_B(
-    torch::stable::Tensor const& B, torch::headeronly::ScalarType const& a_type,
-    int64_t b_type_id,
-    std::optional<torch::headeronly::ScalarType> const&
-        maybe_group_scales_type) {
+torch::Tensor prepack_B(
+    torch::Tensor const& B, at::ScalarType const& a_type, int64_t b_type_id,
+    std::optional<at::ScalarType> const& maybe_group_scales_type) {
   ScalarType const b_type = ScalarType::from_id(b_type_id);
   return prepack_B_dispatch(
       {.B = B,
@@ -65,13 +60,14 @@ torch::stable::Tensor prepack_B(
        .maybe_group_scales_type = maybe_group_scales_type});
 }
 
-STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
-  m.impl("machete_prepack_B", TORCH_BOX(&prepack_B));
-  m.impl("machete_mm", TORCH_BOX(&mm));
+TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, CUDA, m) {
+  m.impl("machete_prepack_B", &prepack_B);
+  m.impl("machete_mm", &mm);
 }
 
-STABLE_TORCH_LIBRARY_IMPL(_C, CompositeExplicitAutograd, m) {
-  m.impl("machete_supported_schedules", TORCH_BOX(&supported_schedules));
+// use CatchAll since supported_schedules has no tensor arguments
+TORCH_LIBRARY_IMPL(TORCH_EXTENSION_NAME, CatchAll, m) {
+  m.impl("machete_supported_schedules", &supported_schedules);
 }
 
 };  // namespace machete

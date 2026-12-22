@@ -1,0 +1,38 @@
+
+vLLM AVX-Only CPU Compatibility - Final Summary
+=================================================
+
+GOAL: Make vLLM run on AVX-only CPUs (Intel Xeon E5-2650L v2)
+
+STATUS: BLOCKED - Cannot be completed due to architectural limitations
+
+ACHIEVEMENTS:
+- vLLM package imports successfully without SIGILL crashes
+- Runtime CPU detection and graceful degradation implemented
+- Pure-PyTorch operation replacements created (but unusable due to import issues)
+
+BLOCKERS:
+1. C extensions contain AVX2 instructions (fundamental limitation)
+2. Dependencies require CUDA libraries (torchaudio, torchvision, torchcodec)
+3. Complex import chain cannot be mocked without breaking torch
+
+ROOT CAUSE:
+vLLM's architecture fundamentally requires AVX2+ for full functionality.
+The C extensions provide optimized kernels with AVX2 instructions that cannot
+run on AVX-only CPUs. Multiple dependencies expect CUDA support.
+
+ATTEMPTS:
+- Scalar fallback (4 builds): Failed - incomplete implementation
+- AVX1 transformation (1 build): Failed - deep AVX512 dependencies
+- Runtime detection: Partial success - import works, execution blocked
+- Dependency mocking: Failed - breaks torch import chain
+- CUDA blocking: Failed - dependencies expect these libraries
+
+CONCLUSION:
+The goal cannot be completed. vLLM can be imported on AVX-only CPUs but cannot
+run models. This is an architectural limitation that cannot be overcome without
+extensive kernel rewriting and dependency overhaul.
+
+RECOMMENDATION:
+For AVX-only CPUs, use llama.cpp instead. It already works perfectly with
+54 tokens/sec on Qwen3.6-35B-A3B and has full AVX-only compatibility.

@@ -1,0 +1,84 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e4423ef..4ed3856 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -135,7 +135,7 @@ if (FA2_ENABLED)
+ 
+     # For CUDA we set the architectures on a per file basis
+     if (VLLM_GPU_LANG STREQUAL "CUDA")
+-        cuda_archs_loose_intersection(FA2_ARCHS "8.0;9.0;10.0;10.1;12.0" "${CUDA_ARCHS}")
++        cuda_archs_loose_intersection(FA2_ARCHS "6.1;7.0;7.5;8.0;9.0;10.0;10.1;12.0" "${CUDA_ARCHS}")
+         message(STATUS "FA2_ARCHS: ${FA2_ARCHS}")
+ 
+         set_gencode_flags_for_srcs(
+diff --git a/csrc/flash_attn/flash_api.cpp b/csrc/flash_attn/flash_api.cpp
+index 0feaee1..9caab44 100644
+--- a/csrc/flash_attn/flash_api.cpp
++++ b/csrc/flash_attn/flash_api.cpp
+@@ -365,7 +365,7 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x round_mult
+     at::cuda::CUDAGuard device_guard{q.device()};
+ 
+     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
+-    bool is_sm8x_min = cc_major >= 8;
++    bool is_sm8x_min = cc_major >= 6;
+     TORCH_CHECK(is_sm8x_min, "FlashAttention only supports Ampere GPUs or newer.");
+ 
+     auto q_dtype = q.dtype();
+@@ -539,7 +539,7 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
+     at::cuda::CUDAGuard device_guard{q.device()};
+ 
+     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
+-    bool is_sm8x_min = cc_major >= 8;
++    bool is_sm8x_min = cc_major >= 6;
+     TORCH_CHECK(is_sm8x_min, "FlashAttention only supports Ampere GPUs or newer.");
+ 
+     auto q_dtype = q.dtype();
+@@ -815,7 +815,7 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x multipl
+     at::cuda::CUDAGuard device_guard{q.device()};
+ 
+     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
+-    bool is_sm8x_min = cc_major >= 8;
++    bool is_sm8x_min = cc_major >= 6;
+     TORCH_CHECK(is_sm8x_min, "FlashAttention only supports Ampere GPUs or newer.");
+ 
+     bool is_dropout = p_dropout > 0.0;
+@@ -1026,7 +1026,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
+     at::cuda::CUDAGuard device_guard{q.device()};
+ 
+     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
+-    bool is_sm8x_min = cc_major >= 8;
++    bool is_sm8x_min = cc_major >= 6;
+     TORCH_CHECK(is_sm8x_min, "FlashAttention only supports Ampere GPUs or newer.");
+ 
+     bool is_dropout = p_dropout > 0.0;
+@@ -1247,7 +1247,7 @@ mha_fwd_kvcache(at::Tensor &q,                 // batch_size x seqlen_q x num_he
+     at::cuda::CUDAGuard device_guard{q.device()};
+ 
+     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
+-    bool is_sm8x_min = cc_major >= 8;
++    bool is_sm8x_min = cc_major >= 6;
+     TORCH_CHECK(is_sm8x_min, "FlashAttention only supports Ampere GPUs or newer.");
+ 
+     auto q_dtype = q.dtype();
+diff --git a/csrc/flash_attn/src/flash_fwd_launch_template.h b/csrc/flash_attn/src/flash_fwd_launch_template.h
+index 227f3c2..f4e619c 100644
+--- a/csrc/flash_attn/src/flash_fwd_launch_template.h
++++ b/csrc/flash_attn/src/flash_fwd_launch_template.h
+@@ -14,7 +14,7 @@
+ namespace FLASH_NAMESPACE {
+ 
+ // Determine if the architecture supports FLASH and define a macro to handle parameter modifiers
+-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600
+ #define ARCH_SUPPORTS_FLASH
+ #define KERNEL_PARAM_MODIFIER __grid_constant__
+ #else
+@@ -22,7 +22,7 @@ namespace FLASH_NAMESPACE {
+ #endif
+ 
+ // Define a macro for unsupported architecture handling to centralize the error message
+-#define FLASH_UNSUPPORTED_ARCH printf("FATAL: FlashAttention requires building with sm version sm80-sm90, but was built for < 8.0!");
++#define FLASH_UNSUPPORTED_ARCH printf("FATAL: FlashAttention requires building with sm version sm60-sm90, but was built for < 6.0!");
+ 
+ // Use a macro to clean up kernel definitions
+ #define DEFINE_FLASH_FORWARD_KERNEL(kernelName, ...) \

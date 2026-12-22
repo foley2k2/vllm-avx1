@@ -1,0 +1,10 @@
+diff --git a/csrc/cpu/input_batch.cpp b/csrc/cpu/input_batch.cpp
+index 8f04e05b4d..9372f48135 100644
+--- a/csrc/cpu/input_batch.cpp
++++ b/csrc/cpu/input_batch.cpp
+@@ -1,4 +1,5 @@
+ #include "cpu_types.hpp"
++#include "sleef_compat.hpp"
+ 
+ #include <algorithm>
+ #include <cstring>

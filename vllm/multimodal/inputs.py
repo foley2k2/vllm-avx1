@@ -1,90 +1,73 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import ABC, abstractmethod
 from collections import UserDict, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import cached_property, partial
+from functools import partial
 from itertools import accumulate
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Literal,
-    TypeAlias,
-    TypedDict,
-    Union,
-    cast,
-)
+from typing import (TYPE_CHECKING, Any, Literal, Optional, TypedDict, TypeVar,
+                    Union, cast, final)
 
 import numpy as np
+import torch
+import torch.types
 from PIL.Image import Image
-from typing_extensions import TypeVar
+from transformers import BatchFeature
+from typing_extensions import NotRequired, TypeAlias
 
-from vllm.utils.collection_utils import is_list_of
-from vllm.utils.import_utils import LazyLoader
-from vllm.utils.jsontree import json_iter_leaves, json_map_leaves
-
-from .media import MediaWithBytes
+from vllm.jsontree import JSONTree, json_map_leaves
+from vllm.utils import full_groupby, is_list_of
 
 if TYPE_CHECKING:
-    import torch
-    import torch.types
-    from transformers.feature_extraction_utils import BatchFeature
-else:
-    torch = LazyLoader("torch", globals(), "torch")
+    from .hasher import MultiModalHashDict
 
+_T = TypeVar("_T")
 
-HfImageItem: TypeAlias = Union["Image", np.ndarray, "torch.Tensor"]
+HfImageItem: TypeAlias = Union[Image, np.ndarray, torch.Tensor]
 """
-A `transformers.image_utils.ImageInput` representing a single image
-item, which can be passed to a HuggingFace `ImageProcessor`.
+A :class:`transformers.image_utils.ImageInput` representing a single image
+item, which can be passed to a HuggingFace :code:`ImageProcessor`.
 """
 
-HfVideoItem: TypeAlias = Union[
-    list["Image"], np.ndarray, "torch.Tensor", list[np.ndarray], list["torch.Tensor"]
-]
+HfVideoItem: TypeAlias = Union[list[Image], np.ndarray, torch.Tensor,
+                               list[np.ndarray], list[torch.Tensor]]
 """
-A `transformers.image_utils.VideoInput` representing a single video
-item, which can be passed to a HuggingFace `VideoProcessor`.
+A :class:`transformers.image_utils.VideoInput` representing a single video
+item, which can be passed to a HuggingFace :code:`VideoProcessor`.
 """
 
-HfAudioItem: TypeAlias = Union[list[float], np.ndarray, "torch.Tensor"]
+HfAudioItem: TypeAlias = Union[list[float], np.ndarray, torch.Tensor]
 """
 Represents a single audio
-item, which can be passed to a HuggingFace `AudioProcessor`.
+item, which can be passed to a HuggingFace :code:`AudioProcessor`.
 """
 
-ImageItem: TypeAlias = Union[HfImageItem, "torch.Tensor", MediaWithBytes[HfImageItem]]
+ImageItem: TypeAlias = Union[HfImageItem, torch.Tensor]
 """
-A `transformers.image_utils.ImageInput` representing a single image
-item, which can be passed to a HuggingFace `ImageProcessor`.
+A :class:`transformers.image_utils.ImageInput` representing a single image
+item, which can be passed to a HuggingFace :code:`ImageProcessor`.
 
 Alternatively, a 3-D tensor or batch of 2-D tensors,
 which are treated as image embeddings;
 these are directly passed to the model without HF processing.
 """
 
-VideoItem: TypeAlias = Union[
-    HfVideoItem,
-    "torch.Tensor",
-    tuple[HfVideoItem, dict[str, Any]],
-    MediaWithBytes[tuple[HfVideoItem, dict[str, Any]]],
-]
+VideoItem: TypeAlias = Union[HfVideoItem, torch.Tensor]
 """
-A `transformers.video_utils.VideoInput` representing a single video item. 
-This can be passed to a HuggingFace `VideoProcessor` 
-with `transformers.video_utils.VideoMetadata`.
+A :class:`transformers.image_utils.VideoInput` representing a single video
+item, which can be passed to a HuggingFace :code:`VideoProcessor`.
 
 Alternatively, a 3-D tensor or batch of 2-D tensors,
 which are treated as video embeddings;
 these are directly passed to the model without HF processing.
 """
 
-AudioItem: TypeAlias = Union[HfAudioItem, tuple[np.ndarray, float], "torch.Tensor"]
+AudioItem: TypeAlias = Union[HfAudioItem, tuple[np.ndarray, float],
+                             torch.Tensor]
 """
 Represents a single audio
-item, which can be passed to a HuggingFace `AudioProcessor`.
+item, which can be passed to a HuggingFace :code:`AudioProcessor`.
 
 Alternatively, a tuple `(audio, sampling_rate)`, where the sampling rate
 is different from that expected by the model;
@@ -95,43 +78,52 @@ which are treated as audio embeddings;
 these are directly passed to the model without HF processing.
 """
 
+ModalityData: TypeAlias = Union[_T, list[_T]]
+"""
+Either a single data item, or a list of data items.
 
-class VisionChunkImage(TypedDict):
-    """Represents an image wrapped as a vision chunk."""
-
-    type: Literal["image"]
-    image: Image
-    uuid: str | None
-
-
-class VisionChunkVideo(TypedDict):
-    """Represents a video chunk with metadata."""
-
-    type: Literal["video_chunk"]
-    video_chunk: list[Image]
-    uuid: str | None
-    prompt: str
-    video_idx: int
+The number of data items allowed per modality is restricted by
+:code:`--limit-mm-per-prompt`.
+"""
 
 
-VisionChunk: TypeAlias = VisionChunkImage | VisionChunkVideo
-"""A vision chunk is either an image or a video chunk."""
+@final
+class MultiModalDataBuiltins(TypedDict, total=False):
+    """Type annotations for modality types predefined by vLLM."""
+
+    image: ModalityData[ImageItem]
+    """The input image(s)."""
+
+    video: ModalityData[VideoItem]
+    """The input video(s)."""
+
+    audio: ModalityData[AudioItem]
+    """The input audio(s)."""
+
+
+MultiModalDataDict: TypeAlias = Mapping[str, ModalityData[Any]]
+"""
+A dictionary containing an entry for each modality type to input.
+
+The built-in modalities are defined by :class:`MultiModalDataBuiltins`.
+"""
 
 
 @dataclass(frozen=True)
 class PlaceholderRange:
-    """Placeholder location information for multi-modal data.
+    """
+    Placeholder location information for multi-modal data.
 
     Example:
-    Prompt: `AAAA BBBB What is in these images?`
 
-    Images A and B will have:
+        Prompt: :code:`AAAA BBBB What is in these images?`
 
-    ```
-    A: PlaceholderRange(offset=0, length=4)
-    B: PlaceholderRange(offset=5, length=4)
-    ```
+        Images A and B will have:
 
+        .. code-block::
+
+            A: PlaceholderRange(offset=0, length=4)
+            B: PlaceholderRange(offset=5, length=4)
     """
 
     offset: int
@@ -140,68 +132,17 @@ class PlaceholderRange:
     length: int
     """The length of the placeholder."""
 
-    is_embed: "torch.Tensor | None" = None
+    is_embed: Optional[torch.Tensor] = None
     """
     A boolean mask of shape `(length,)` indicating which positions
     between `offset` and `offset + length` to assign embeddings to.
     """
 
-    @cached_property
-    def embeds_cumsum(self) -> list[int] | None:
-        # python list so python indexing avoids torch C++ overhead/conversions/deallocs
-        return None if self.is_embed is None else self.is_embed.cumsum(dim=0).tolist()
-
     def get_num_embeds(self) -> int:
-        if self.embeds_cumsum is None:
+        if self.is_embed is None:
             return self.length
 
-        return self.embeds_cumsum[-1] if self.embeds_cumsum else 0
-
-    def get_embeds_indices_in_range(
-        self, start_idx: int, end_idx: int
-    ) -> tuple[int, int]:
-        """Returns the starting and ending indices of the embeddings of encoder outputs
-        in the range of [start_idx, end_idx) in the placeholders.
-
-        For example, given:
-        PlaceholderRange(offset=2, length=5, is_embed=[False, True, False, True, True])
-
-        If start_idx=3 and end_idx=5, the output is (1, 3) because we want to get
-        the second and the third embeddings from the encoder output.
-        """
-        if self.embeds_cumsum is None:
-            return start_idx, end_idx
-
-        embeds_start_idx = self.embeds_cumsum[start_idx - 1] if start_idx > 0 else 0
-        embeds_end_idx = self.embeds_cumsum[end_idx - 1] if end_idx > 0 else 0
-
-        return embeds_start_idx, embeds_end_idx
-
-    def extract_embeds_range(self) -> list[tuple[int, int]]:
-        """Extract the start and end indices of the embedded region in prompt.
-
-        For example, given `PlaceholderRange(offset=2, length=5)` and
-        `is_embed = [False, True, False, True, True]`, the output is
-        `[(1 + offset, 1 + offset), (3 + offset, 4 + offset)]`.
-
-        Returns:
-            A tuple `(start, end)` representing the start and end
-            indices (inclusive) of the embedded region.
-            Returns full placeholder range if `is_embed` is `None`.
-
-        """
-        if self.is_embed is None:
-            return [(self.offset, self.offset + self.length - 1)]
-
-        mask_i = self.is_embed.int()
-        starts = torch.nonzero(
-            torch.diff(mask_i, prepend=mask_i.new_zeros(1)) == 1
-        ).flatten()
-        ends = torch.nonzero(
-            torch.diff(mask_i, append=mask_i.new_zeros(1)) == -1
-        ).flatten()
-        ranges = torch.stack((starts, ends), dim=1) + self.offset
-        return [tuple(x) for x in ranges.tolist()]
+        return int(self.is_embed.sum().item())
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, self.__class__):
@@ -217,205 +158,61 @@ class PlaceholderRange:
         return nested_tensors_equal(self.is_embed, other.is_embed)
 
 
-NestedTensors: TypeAlias = Union[
-    list["NestedTensors"],
-    list["torch.Tensor"],
-    "torch.Tensor",
-    tuple["torch.Tensor", ...],
-]
+NestedTensors = Union[list["NestedTensors"], list[torch.Tensor], torch.Tensor,
+                      tuple[torch.Tensor, ...]]
 """
 Uses a list instead of a tensor if the dimensions of each element do not match.
 """
 
 
-def nested_tensors_equal(
-    a: NestedTensors,
-    b: NestedTensors,
-    check_dtype: bool = True,
-) -> bool:
-    """Equality check between
-    [`NestedTensors`][vllm.multimodal.inputs.NestedTensors] objects.
-
-    If `check_dtype` is `True`, the tensors must have the same dtype.
-    """
-    check_dtype_func = lambda a, b, check_dtype: (
-        a.dtype == b.dtype if check_dtype else True
-    )
+def nested_tensors_equal(a: NestedTensors, b: NestedTensors) -> bool:
+    """Equality check between :data:`NestedTensors` objects."""
     if isinstance(a, torch.Tensor):
-        return (
-            isinstance(b, torch.Tensor)
-            and torch.equal(a, b)
-            and check_dtype_func(a, b, check_dtype)
-        )
+        return isinstance(b, torch.Tensor) and torch.equal(a, b)
     elif isinstance(b, torch.Tensor):
-        return (
-            isinstance(a, torch.Tensor)
-            and torch.equal(b, a)
-            and check_dtype_func(b, a, check_dtype)
-        )
+        return isinstance(a, torch.Tensor) and torch.equal(b, a)
 
     if isinstance(a, list):
-        return (
-            isinstance(b, list)
-            and len(a) == len(b)
-            and all(nested_tensors_equal(a_, b_, check_dtype) for a_, b_ in zip(a, b))
-        )
+        return (isinstance(b, list)
+                and all(nested_tensors_equal(a_, b_) for a_, b_ in zip(a, b)))
     if isinstance(b, list):
-        return (
-            isinstance(a, list)
-            and len(b) == len(a)
-            and all(nested_tensors_equal(b_, a_, check_dtype) for b_, a_ in zip(b, a))
-        )
-
-    if isinstance(a, tuple):
-        return (
-            isinstance(b, tuple)
-            and len(a) == len(b)
-            and all(nested_tensors_equal(a_, b_, check_dtype) for a_, b_ in zip(a, b))
-        )
-    if isinstance(b, tuple):
-        return (
-            isinstance(a, tuple)
-            and len(b) == len(a)
-            and all(nested_tensors_equal(b_, a_, check_dtype) for b_, a_ in zip(b, a))
-        )
+        return (isinstance(a, list)
+                and all(nested_tensors_equal(b_, a_) for b_, a_ in zip(b, a)))
 
     # Both a and b are scalars
     return a == b
 
 
-def _nested_tensors_are_cpu(tensors: NestedTensors) -> bool:
-    """Whether every tensor in `tensors` lives in host memory."""
-    return not any(
-        isinstance(x, torch.Tensor) and not x.is_cpu for x in json_iter_leaves(tensors)
-    )
-
-
-def _is_dense(t: torch.Tensor) -> bool:
-    """Whether `t`'s elements fill a contiguous storage range, possibly
-    permuted (e.g. a transposed matrix). Such layouts can be copied with
-    pitched cudaMemcpy2D/3DAsync directly from pinned memory, whereas
-    gapped layouts (e.g. strided slices) stage through a pageable temp."""
-    if not t.is_contiguous():
-        expected_stride = 1
-        for stride, size in sorted(zip(t.stride(), t.shape)):
-            if size > 1:
-                if stride != expected_stride:
-                    return False
-                expected_stride *= size
-    return True
-
-
-def _nested_tensors_h2d(
-    tensors: NestedTensors,
-    device: torch.types.Device,
-    *,
-    pin_memory: bool = False,
-) -> NestedTensors:
-    if device is None:
-        return tensors
-
-    def _h2d(x: torch.Tensor) -> torch.Tensor:
-        if not isinstance(x, torch.Tensor):
-            return x
-        if pin_memory and x.is_cpu and not (x.is_pinned() and _is_dense(x)):
-            # Ensure tensor is pinned and dense for non_blocking H2D copy.
-            x = x.new_empty(x.shape, pin_memory=True).copy_(x)
-        return x.to(device=device, non_blocking=True)
-
-    return json_map_leaves(_h2d, tensors)
-
-
-BatchedTensorInputs: TypeAlias = dict[str, NestedTensors]
+BatchedTensorInputs: TypeAlias = Mapping[str, NestedTensors]
 """
 A dictionary containing nested tensors which have been batched via
-[`MultiModalKwargsItems.get_data`][vllm.multimodal.inputs.MultiModalKwargsItems.get_data].
+:meth:`MultiModalKwargs.batch`.
 """
 
 
-def batched_tensors_equal(a: BatchedTensorInputs, b: BatchedTensorInputs) -> bool:
-    """Equality check between
-    [`BatchedTensorInputs`][vllm.multimodal.inputs.BatchedTensorInputs] objects.
+@dataclass(frozen=True)
+class MultiModalFieldElem:
     """
-    return all(k in b and nested_tensors_equal(a[k], b[k]) for k in a)
-
-
-@dataclass(slots=True)
-class MultiModalFeatureSpec:
-    """Represents a single multimodal input with its processed data and metadata.
-
-    Used to track multimodal data through processing and caching.
-    A request containing multiple multimodal items will have one
-    `MultiModalFeatureSpec` per item.
-    """
-
-    data: "MultiModalKwargsItem | None"
-    """
-    Represents multimodal data for this feature.
-
-    Can be `None` if the item is cached, to skip IPC between API server
-    and engine core processes.
+    Represents a keyword argument corresponding to a multi-modal item
+    in :class:`MultiModalKwargs`.
     """
 
     modality: str
-    """The input modality, e.g., `"image"`, `"audio"`, `"video"`."""
-
-    identifier: str
-    """The hash for caching encoder outputs (with LoRA prefix if applicable)."""
-
-    mm_position: PlaceholderRange
     """
-    The location of the `modality` tokens corresponding to this item
-    in the prompt, e.g., `PlaceholderRange(offset=2, length=336)`.
+    The modality of the corresponding multi-modal item.
+    Each multi-modal item can consist of multiple keyword arguments.
     """
 
-    mm_hash: str | None = None
-    """The hash for caching processor outputs (without LoRA prefix)."""
-
-    skip_mm_cache: bool = False
+    key: str
     """
-    If true, skip the multimodal processor cache for this item/feature so
-    pre-rendered or unrecorded features do not insert into or evict entries
-    from the receiver cache.
-    """
-
-    is_metadata_only: bool = False
-    """Whether `data` only supplies the layout, not inputs for the encoder."""
-
-    encoder_input_is_fallback: bool = False
-    """Whether local input was borrowed for an originally metadata-only item."""
-
-    shm_encoder_input_source: int | None = None
-    """Input in the same request whose resolved SHM payload the worker can reuse."""
-
-    @staticmethod
-    def gather_kwargs(features: list["MultiModalFeatureSpec"], keys: set[str]):
-        kwargs = defaultdict[str, list[NestedTensors]](list)
-
-        for f in features:
-            item = f.data
-            if item is not None:
-                for k in keys:
-                    if k in item:
-                        kwargs[k].append(item[k].data)
-
-        return dict(kwargs)
-
-
-@dataclass(slots=True)
-class MultiModalFieldElem:
-    """Represents a processed keyword argument to pass to a model for a
-    [`MultiModalKwargsItem`][vllm.multimodal.inputs.MultiModalKwargsItem].
+    The key of this field in :class:`MultiModalKwargs`,
+    i.e. the name of the keyword argument to be passed to the model.
     """
 
     data: NestedTensors
     """
-    The tensor data of this field in
-    [`MultiModalKwargsItem`][vllm.multimodal.inputs.MultiModalKwargsItem],
+    The tensor data of this field in :class:`MultiModalKwargs`,
     i.e. the value of the keyword argument to be passed to the model.
-
-    It may be set to `None` if it is determined that the item is cached
-    in `EngineCore`.
     """
 
     field: "BaseMultiModalField"
@@ -424,53 +221,29 @@ class MultiModalFieldElem:
     in order to batch multi-modal items together for model inference.
     """
 
-    skip_mm_cache: bool = False
-    """If True, this field carries its full tensor data for inference but must
-    not be inserted into, or update, the receiver-side multimodal LRU cache.
-
-    The combination of `data` and this flag encodes three states:
-
-    * `data` is a full tensor, `skip_mm_cache=False`: a normal item that
-      participates in both the sender and receiver LRU (insertion and update).
-    * `data=None`, `skip_mm_cache=False`: the sender has already cached
-      this item; the receiver resolves the data by hash from its cache.
-    * `data` is a full tensor, `skip_mm_cache=True`: an item rebuilt from
-      the render endpoint's `features`. It bypassed the sender cache, so it
-      must bypass the receiver cache as well; inserting it would evict P1
-      entries that the sender still believes are cached, causing a later
-      `MultiModalCacheMissError`.
-    """
-
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, self.__class__):
             return False
 
-        if self.data is None:
-            data_equal = other.data is None
-        elif other.data is None:
-            data_equal = self.data is None
-        else:
-            data_equal = nested_tensors_equal(self.data, other.data)
-
-        return data_equal and type(self.field) is type(other.field)  # noqa: E721
+        return ((self.modality, self.key) == (other.modality, other.key)
+                and nested_tensors_equal(self.data, other.data)
+                and type(self.field) == type(other.field))  # noqa: E721
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True)
 class BaseMultiModalField(ABC):
-    """Defines how to interpret tensor data belonging to a keyword argument for
-    [`MultiModalKwargsItems`][vllm.multimodal.inputs.MultiModalKwargsItems],
-    and vice versa.
+    """
+    Defines how to interpret tensor data belonging to a keyword argument in
+    :class:`MultiModalKwargs` for multiple multi-modal items, and vice versa.
     """
 
-    keep_on_cpu: bool = False
-    """
-    If `True`, then this field is excluded from being moved to the accelerator when
-    [`group_and_batch_mm_items`][vllm.multimodal.utils.group_and_batch_mm_items]
-    is called to batch the data.
-    """
-
-    def _field_factory(self):
-        f = partial(MultiModalFieldElem, field=self)
+    def _field_factory(self, *, modality: str, key: str):
+        f = partial(
+            MultiModalFieldElem,
+            modality=modality,
+            key=key,
+            field=self,
+        )
 
         # Allow passing data as positional argument
         def factory(data: NestedTensors) -> MultiModalFieldElem:
@@ -485,69 +258,36 @@ class BaseMultiModalField(ABC):
         key: str,
         data: NestedTensors,
     ) -> Sequence[MultiModalFieldElem]:
-        """Construct
-        [`MultiModalFieldElem`][vllm.multimodal.inputs.MultiModalFieldElem]
-        instances to represent the provided data.
-
-        This is the inverse of
-        [`reduce_data`][vllm.multimodal.inputs.BaseMultiModalField.reduce_data].
+        """
+        Construct :class:`MultiModalFieldElem` instances to represent
+        the provided data.
+        
+        This is the inverse of :meth:`reduce_data`.
         """
         raise NotImplementedError
 
     @abstractmethod
-    def _reduce_data(
-        self, batch: list[NestedTensors], *, pin_memory: bool
-    ) -> NestedTensors:
+    def _reduce_data(self, batch: list[NestedTensors]) -> NestedTensors:
         raise NotImplementedError
 
-    def reduce_data(
-        self,
-        elems: list[MultiModalFieldElem],
-        *,
-        device: torch.types.Device = None,
-        pin_memory: bool = False,
-    ) -> NestedTensors:
-        """Merge the data from multiple instances of
-        [`MultiModalFieldElem`][vllm.multimodal.inputs.MultiModalFieldElem].
+    def reduce_data(self, elems: list[MultiModalFieldElem]) -> NestedTensors:
+        """
+        Merge the data from multiple instances of :class:`MultiModalFieldElem`.
 
-        This is the inverse of
-        [`build_elems`][vllm.multimodal.inputs.BaseMultiModalField.build_elems].
+        This is the inverse of :meth:`build_elems`.
         """
         field_types = [type(item.field) for item in elems]
         if len(set(field_types)) > 1:
             raise ValueError(f"Cannot merge different {field_types=}")
 
-        if device is not None and self.keep_on_cpu:
-            device = "cpu"
-        if pin_memory and self.keep_on_cpu:
-            pin_memory = False
-        if device == "cpu" or device == torch.device("cpu"):
-            pin_memory = False
-
-        batch = [elem.data for elem in elems]
-        if pin_memory and not _nested_tensors_are_cpu(batch):
-            # Data already sits on an accelerator (e.g. a device-side HF
-            # processor handed it over by IPC). Pinning is a host-memory
-            # concept, and `pin_memory()` rejects device tensors outright.
-            pin_memory = False
-        out = self._reduce_data(batch, pin_memory=pin_memory)
-        return _nested_tensors_h2d(out, device=device, pin_memory=pin_memory)
+        return self._reduce_data([item.data for item in elems])
 
 
-def _promote_dtypes(tensors: Sequence[torch.Tensor]) -> torch.dtype:
-    # Match stack/cat promotion when preallocating their output.
-    it = iter(tensors)
-    dtype = next(it).dtype
-    for tensor in it:
-        if tensor.dtype != dtype:
-            dtype = torch.promote_types(dtype, tensor.dtype)
-    return dtype
-
-
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True)
 class MultiModalBatchedField(BaseMultiModalField):
-    """Info:
-    [`MultiModalFieldConfig.batched`][vllm.multimodal.inputs.MultiModalFieldConfig.batched]
+    """
+    See also:
+        :func:`MultiModalFieldConfig.batched`
     """
 
     def build_elems(
@@ -556,39 +296,31 @@ class MultiModalBatchedField(BaseMultiModalField):
         key: str,
         data: NestedTensors,
     ) -> Sequence[MultiModalFieldElem]:
-        field_factory = self._field_factory()
+        field_factory = self._field_factory(modality=modality, key=key)
         return [field_factory(item) for item in data]
 
-    def _reduce_data(
-        self, batch: list[NestedTensors], *, pin_memory: bool
-    ) -> NestedTensors:
+    def _reduce_data(self, batch: list[NestedTensors]) -> NestedTensors:
         if len(batch) > 0 and is_list_of(batch, torch.Tensor, check="all"):
-            batch = cast(list[torch.Tensor], batch)
             if len(batch) == 1:
                 # An optimization when `batch` contains only one tensor:
                 # - produce exactly same result as `torch.stack(batch)`
                 # - will achieve zero-copy if the tensor is contiguous
-                return batch[0].unsqueeze(0)
+                return batch[0].unsqueeze(0).contiguous()
             first_shape = batch[0].shape
             if all(elem.shape == first_shape for elem in batch):
-                out = batch[0].new_empty(
-                    (len(batch), *first_shape),
-                    dtype=_promote_dtypes(batch),
-                    pin_memory=pin_memory,
-                )
-                return torch.stack(batch, out=out)
+                return torch.stack(batch)
 
         return batch
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True)
 class MultiModalFlatField(BaseMultiModalField):
-    """Info:
-    [`MultiModalFieldConfig.flat`][vllm.multimodal.inputs.MultiModalFieldConfig.flat]
-    [`MultiModalFieldConfig.flat_from_sizes`][vllm.multimodal.inputs.MultiModalFieldConfig.flat_from_sizes]
     """
-
-    slices: Sequence[slice] | Sequence[Sequence[slice]]
+    See also:
+        :func:`MultiModalFieldConfig.flat`
+        :func:`MultiModalFieldConfig.flat_from_sizes`
+    """
+    slices: Union[Sequence[slice], Sequence[Sequence[slice]]]
     dim: int = 0
 
     def build_elems(
@@ -597,88 +329,38 @@ class MultiModalFlatField(BaseMultiModalField):
         key: str,
         data: NestedTensors,
     ) -> Sequence[MultiModalFieldElem]:
-        field_factory = self._field_factory()
+        field_factory = self._field_factory(modality=modality, key=key)
         if not is_list_of(self.slices, slice, check="all"):
-            assert isinstance(data, torch.Tensor), (
+            assert isinstance(data, torch.Tensor), \
                 "torch.Tensor is required for multiple slices"
-            )
         return [field_factory(data[cast(slice, s)]) for s in self.slices]
 
-    def _reduce_data(
-        self, batch: list[NestedTensors], *, pin_memory: bool
-    ) -> NestedTensors:
+    def _reduce_data(self, batch: list[NestedTensors]) -> NestedTensors:
         if len(batch) > 0 and is_list_of(batch, torch.Tensor, check="all"):
-            batch = cast(list[torch.Tensor], batch)
             if len(batch) == 1:
                 # An optimization when `batch` contains only one tensor:
                 # - produce exactly same result as `torch.concat(batch)`
                 # - will achieve zero-copy if the tensor is contiguous
-                return batch[0]
+                return batch[0].contiguous()
 
-            dim = self.dim + (self.dim < 0) * len(batch[0].shape)
-            dtype = _promote_dtypes(batch)
+            def _expect_same_shape(tensor: torch.Tensor):
+                return tensor.shape[:self.dim] + tensor.shape[self.dim + 1:]
 
-            def _shape_before_after(tensor: torch.Tensor):
-                return tensor.shape[:dim], tensor.shape[dim + 1 :]
+            first_shape = _expect_same_shape(batch[0])
 
-            first_shape = _shape_before_after(batch[0])
-
-            if all(_shape_before_after(elem) == first_shape for elem in batch):
-                shape_before, shape_after = first_shape
-                shape_concat = sum(item.shape[dim] for item in batch)
-                out = batch[0].new_empty(
-                    (*shape_before, shape_concat, *shape_after),
-                    dtype=dtype,
-                    pin_memory=pin_memory,
-                )
-                return torch.concat(batch, dim=self.dim, out=out)
-
-            # Variable-length case: non-concat dimensions differ
-            # (e.g., Ultravox with different audio durations).
-            # Use slice-assign approach (more efficient than padding).
-            # See: https://github.com/vllm-project/vllm/issues/31658
-
-            ndim = batch[0].ndim
-
-            # Step 1: Compute output shape
-            # - Non-concat dims: take max across batch
-            # - Concat dim: sum across batch
-            max_sizes: list[int] = []
-            for d in range(ndim):
-                if d == dim:
-                    max_sizes.append(sum(t.shape[d] for t in batch))
-                else:
-                    max_sizes.append(max(t.shape[d] for t in batch))
-
-            # Step 2: Create zero-initialized output tensor
-            out = batch[0].new_zeros(max_sizes, dtype=dtype, pin_memory=pin_memory)
-
-            # Step 3: Slice-assign each tensor to its proper position
-            concat_offset = 0
-            for tensor in batch:
-                slices: list[slice] = []
-                for d in range(ndim):
-                    if d == dim:
-                        slices.append(
-                            slice(concat_offset, concat_offset + tensor.shape[d])
-                        )
-                    else:
-                        slices.append(slice(0, tensor.shape[d]))
-                out[tuple(slices)] = tensor
-                concat_offset += tensor.shape[dim]
-
-            return out
+            if all(_expect_same_shape(elem) == first_shape for elem in batch):
+                return torch.concat(batch, dim=self.dim)
 
         assert self.dim == 0, "dim == 0 is required for nested list"
         return [e for elem in batch for e in elem]
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True)
 class MultiModalSharedField(BaseMultiModalField):
-    """Info:
-    [`MultiModalFieldConfig.shared`][vllm.multimodal.inputs.MultiModalFieldConfig.shared]
     """
-
+    See also:
+        :func:`MultiModalFieldConfig.shared`
+    """
     batch_size: int
 
     def build_elems(
@@ -687,189 +369,161 @@ class MultiModalSharedField(BaseMultiModalField):
         key: str,
         data: NestedTensors,
     ) -> Sequence[MultiModalFieldElem]:
-        field_factory = self._field_factory()
+        field_factory = self._field_factory(modality=modality, key=key)
         return [field_factory(data)] * self.batch_size
 
-    def _reduce_data(
-        self,
-        batch: list[NestedTensors],
-        *,
-        pin_memory: bool,
-    ) -> NestedTensors:
+    def _reduce_data(self, batch: list[NestedTensors]) -> NestedTensors:
         return batch[0]
 
 
-@dataclass(frozen=True, slots=True)
 class MultiModalFieldConfig:
+
     @staticmethod
-    def batched(modality: str, *, keep_on_cpu: bool = False):
-        """Defines a field where an element in the batch is obtained by
+    def batched(modality: str):
+        """
+        Defines a field where an element in the batch is obtained by
         indexing into the first dimension of the underlying data.
 
         Args:
             modality: The modality of the multi-modal item that uses this
                 keyword argument.
-            keep_on_cpu: Whether to keep this field on the CPU for the model inputs.
 
         Example:
-        ```
-        Input:
-            Data: [[AAAA]
-                [BBBB]
-                [CCCC]]
 
-        Output:
-            Element 1: [AAAA]
-            Element 2: [BBBB]
-            Element 3: [CCCC]
-        ```
+            .. code-block::
 
+                Input:
+                    Data: [[AAAA]
+                        [BBBB]
+                        [CCCC]]
+
+                Output:
+                    Element 1: [AAAA]
+                    Element 2: [BBBB]
+                    Element 3: [CCCC]
         """
         return MultiModalFieldConfig(
-            field=MultiModalBatchedField(keep_on_cpu=keep_on_cpu),
+            field=MultiModalBatchedField(),
             modality=modality,
         )
 
     @staticmethod
-    def flat(
-        modality: str,
-        slices: Sequence[slice] | Sequence[Sequence[slice]],
-        dim: int = 0,
-        *,
-        keep_on_cpu: bool = False,
-    ):
-        """Defines a field where an element in the batch is obtained by
+    def flat(modality: str,
+             slices: Union[Sequence[slice], Sequence[Sequence[slice]]],
+             dim: int = 0):
+        """
+        Defines a field where an element in the batch is obtained by
         slicing along the first dimension of the underlying data.
 
         Args:
             modality: The modality of the multi-modal item that uses this
                 keyword argument.
             slices: For each multi-modal item, a slice (dim=0) or a tuple of
-                slices (dim>0) that is used to extract the data corresponding
+                slices (dim>0) that is used to extract the data corresponding 
                 to it.
             dim: The dimension to extract data, default to 0.
-            keep_on_cpu: Whether to keep this field on the CPU for the model inputs.
 
         Example:
-        ```
-        Given:
-            slices: [slice(0, 3), slice(3, 7), slice(7, 9)]
 
-        Input:
-            Data: [AAABBBBCC]
+            .. code-block::
+        
+                Given:
+                    slices: [slice(0, 3), slice(3, 7), slice(7, 9)]
 
-        Output:
-            Element 1: [AAA]
-            Element 2: [BBBB]
-            Element 3: [CC]
-        ```
+                Input:
+                    Data: [AAABBBBCC]
 
-        ```
-        Given:
-            slices: [
-                (slice(None), slice(0, 3)),
-                (slice(None), slice(3, 7)),
-                (slice(None), slice(7, 9))]
-            dim: 1
+                Output:
+                    Element 1: [AAA]
+                    Element 2: [BBBB]
+                    Element 3: [CC]
+            
+            .. code-block::
 
-        Input:
-            Data: [[A],[A],[A],[B],[B],[B],[B],[C],[C]]
+                Given:
+                    slices: [
+                        (slice(None), slice(0, 3)),
+                        (slice(None), slice(3, 7)),
+                        (slice(None), slice(7, 9))]
+                    dim: 1
 
-        Output:
-            Element 1: [[A],[A],[A]]
-            Element 2: [[B],[B],[B],[B]]
-            Element 3: [[C],[C]]
-        ```
+                Input:
+                    Data: [[A],[A],[A],[B],[B],[B],[B],[C],[C]]
 
+                Output:
+                    Element 1: [[A],[A],[A]]
+                    Element 2: [[B],[B],[B],[B]]
+                    Element 3: [[C],[C]]
         """
         return MultiModalFieldConfig(
-            field=MultiModalFlatField(
-                slices=slices,
-                dim=dim,
-                keep_on_cpu=keep_on_cpu,
-            ),
+            field=MultiModalFlatField(slices=slices, dim=dim),
             modality=modality,
         )
 
     @staticmethod
-    def flat_from_sizes(
-        modality: str,
-        size_per_item: "torch.Tensor",
-        dim: int = 0,
-        *,
-        keep_on_cpu: bool = False,
-    ):
-        """Defines a field where an element in the batch is obtained by
+    def flat_from_sizes(modality: str,
+                        size_per_item: torch.Tensor,
+                        dim: int = 0):
+        """
+        Defines a field where an element in the batch is obtained by
         slicing along the first dimension of the underlying data.
 
         Args:
             modality: The modality of the multi-modal item that uses this
                 keyword argument.
-            size_per_item: For each multi-modal item, the size of the slice
-                that is used to extract the data corresponding to it.
+            slices: For each multi-modal item, the size of the slice that
+                is used to extract the data corresponding to it.
             dim: The dimension to slice, default to 0.
-            keep_on_cpu: Whether to keep this field on the CPU for the model inputs.
 
         Example:
-        ```
-        Given:
-            size_per_item: [3, 4, 2]
 
-        Input:
-            Data: [AAABBBBCC]
+            .. code-block::
+        
+                Given:
+                    size_per_item: [3, 4, 2]
 
-        Output:
-            Element 1: [AAA]
-            Element 2: [BBBB]
-            Element 3: [CC]
-        ```
+                Input:
+                    Data: [AAABBBBCC]
 
-        ```
-        Given:
-            size_per_item: [3, 4, 2]
-            dim: 1
+                Output:
+                    Element 1: [AAA]
+                    Element 2: [BBBB]
+                    Element 3: [CC]
 
-        Input:
-            Data: [[A],[A],[A],[B],[B],[B],[B],[C],[C]]
+            
+            .. code-block::
 
-        Output:
-            Element 1: [[A],[A],[A]]
-            Element 2: [[B],[B],[B],[B]]
-            Element 3: [[C],[C]]
-        ```
+                Given:
+                    slices: [3, 4, 2]
+                    dim: 1
 
-        Info:
-            [`MultiModalFieldConfig.flat`][vllm.multimodal.inputs.MultiModalFieldConfig.flat]
+                Input:
+                    Data: [[A],[A],[A],[B],[B],[B],[B],[C],[C]]
 
+                Output:
+                    Element 1: [[A],[A],[A]]
+                    Element 2: [[B],[B],[B],[B]]
+                    Element 3: [[C],[C]]
+    
+        See also:
+            :func:`MultiModalFieldConfig.flat`
         """
+
         if size_per_item.ndim != 1:
-            raise ValueError(
-                "size_per_item should be a 1-D tensor, "
-                f"but found shape: {size_per_item.shape}"
-            )
+            raise ValueError("size_per_item should be a 1-D tensor, "
+                             f"but found shape: {size_per_item.shape}")
 
         slice_idxs = [0, *accumulate(size_per_item)]
-        slices = [
-            (slice(None, None, None),) * dim
-            + (slice(slice_idxs[i], slice_idxs[i + 1]),)
-            for i in range(len(size_per_item))
-        ]
+        slices = [(slice(None, None, None), ) * dim +
+                  (slice(slice_idxs[i], slice_idxs[i + 1]), )
+                  for i in range(len(size_per_item))]
 
-        return MultiModalFieldConfig.flat(
-            modality,
-            slices,
-            dim=dim,
-            keep_on_cpu=keep_on_cpu,
-        )
+        return MultiModalFieldConfig.flat(modality, slices, dim=dim)
 
     @staticmethod
-    def shared(
-        modality: str,
-        batch_size: int,
-        *,
-        keep_on_cpu: bool = False,
-    ):
-        """Defines a field where an element in the batch is obtained by
+    def shared(modality: str, batch_size: int):
+        """
+        Defines a field where an element in the batch is obtained by
         taking the entirety of the underlying data.
 
         This means that the data is the same for each element in the batch.
@@ -878,34 +532,33 @@ class MultiModalFieldConfig:
             modality: The modality of the multi-modal item that uses this
                 keyword argument.
             batch_size: The number of multi-modal items which share this data.
-            keep_on_cpu: Whether to keep this field on the CPU for the model inputs.
 
         Example:
-        ```
-        Given:
-            batch_size: 4
 
-        Input:
-            Data: [XYZ]
+            .. code-block::
+        
+                Given:
+                    batch_size: 4
 
-        Output:
-            Element 1: [XYZ]
-            Element 2: [XYZ]
-            Element 3: [XYZ]
-            Element 4: [XYZ]
-        ```
+                Input:
+                    Data: [XYZ]
 
+                Output:
+                    Element 1: [XYZ]
+                    Element 2: [XYZ]
+                    Element 3: [XYZ]
+                    Element 4: [XYZ]
         """
         return MultiModalFieldConfig(
-            field=MultiModalSharedField(
-                batch_size=batch_size,
-                keep_on_cpu=keep_on_cpu,
-            ),
+            field=MultiModalSharedField(batch_size),
             modality=modality,
         )
 
-    field: BaseMultiModalField
-    modality: str
+    def __init__(self, field: BaseMultiModalField, modality: str) -> None:
+        super().__init__()
+
+        self.field = field
+        self.modality = modality
 
     def build_elems(
         self,
@@ -916,72 +569,351 @@ class MultiModalFieldConfig:
 
 
 class MultiModalKwargsItem(UserDict[str, MultiModalFieldElem]):
-    """A dictionary of processed keyword arguments to pass to the model,
-    corresponding to a single item in
-    [`MultiModalDataItems`][vllm.multimodal.parse.MultiModalDataItems].
+    """
+    A collection of :class:`MultiModalFieldElem`
+    corresponding to a data item in :class:`MultiModalDataItems`.
     """
 
     @staticmethod
-    def dummy(nbytes: int = 1):
-        """Convenience class for testing."""
-        mm_elem = MultiModalFieldElem(
-            data=torch.empty(nbytes, dtype=torch.uint8),
-            field=MultiModalSharedField(batch_size=1),
-        )
-        return MultiModalKwargsItem({"dummy": mm_elem})
+    def from_elems(elems: Sequence[MultiModalFieldElem]):
+        return MultiModalKwargsItem({elem.key: elem for elem in elems})
 
-    def get_data(self) -> dict[str, NestedTensors]:
-        return {key: elem.data for key, elem in self.items()}
+    @property
+    def modality(self) -> str:
+        modalities = {elem.modality for elem in self.data.values()}
+        assert len(modalities) == 1, f"Found different modalities={modalities}"
+        return next(iter(modalities))
 
 
-_I = TypeVar(
-    "_I",
-    MultiModalKwargsItem,
-    MultiModalKwargsItem | None,
-    default=MultiModalKwargsItem,
-)
+# NOTE: UserDict is for V0 compatibility.
+# V1 should access individual items via `get_item`.
+class MultiModalKwargs(UserDict[str, NestedTensors]):
+    """
+    A dictionary that represents the keyword arguments to
+    :meth:`~torch.nn.Module.forward`.
 
-
-class MultiModalKwargsItems(UserDict[str, Sequence[_I]]):
-    """A dictionary of processed multi-modal inputs by modality.
-
-    For example, given a processor that processes
-    images into `pixel_values` and `image_grid_thw`,
-    and audios into `input_audio_features`,
-    a prompt with 2 images and 1 audio will be processed
-    into a `MultiModalKwargsItems` with the following structure:
-
-    ```python
-    MultiModalKwargsItems(
-        {
-            "image": [
-                # For the first image
-                MultiModalKwargsItem({"pixel_values": ..., "image_grid_thw": ...}),
-                # For the second imgae
-                MultiModalKwargsItem({"pixel_values": ..., "image_grid_thw": ...}),
-            ],
-            "audio": [
-                # For the first audio
-                MultiModalKwargsItem({"input_audio_features": ...}),
-            ],
-        }
-    )
-    ```
-
-    Unlike HF processing which returns all items
-    in a single dictionary with batched keyword arguments,
-    we split up the items because some of them may already be cached.
-    Also, items from multiple requests may be batched together to improve throughput,
-    using the logic defined by the
-    [`BaseMultiModalField`][vllm.multimodal.inputs.BaseMultiModalField]
-    for each keyword argument.
+    The metadata :code:`items` enables us to obtain the keyword arguments
+    corresponding to each data item in :class:`MultiModalDataItems`, via
+    :meth:`get_item` and :meth:`get_items`.
     """
 
     @staticmethod
     def from_hf_inputs(
-        hf_inputs: "BatchFeature",
+        hf_inputs: BatchFeature,
         config_by_key: Mapping[str, MultiModalFieldConfig],
     ):
+        # NOTE: This skips fields in `hf_inputs` that are not in `config_by_key`
+        # We assume that those fields are not used in vLLM
+        elems_by_key = dict[str, Sequence[MultiModalFieldElem]]()
+        keys_by_modality = defaultdict[str, set[str]](set)
+        for key, config in config_by_key.items():
+            batch = hf_inputs.get(key)
+            if batch is not None:
+                elems = config.build_elems(key, batch)
+                if len(elems) > 0:
+                    elems_by_key[key] = elems
+                    keys_by_modality[config.modality].add(key)
+
+        items = list[MultiModalKwargsItem]()
+        for modality, keys in keys_by_modality.items():
+            elems_in_modality = {k: elems_by_key[k] for k in keys}
+            batch_sizes = {k: len(v) for k, v in elems_in_modality.items()}
+
+            if len(set(batch_sizes.values())) > 1:
+                raise ValueError(
+                    f"Cannot merge different batch sizes for {modality=}! "
+                    f"Found: {batch_sizes=}")
+
+            batch_size = next(iter(batch_sizes.values()))
+            for item_idx in range(batch_size):
+                elems = [v[item_idx] for v in elems_in_modality.values()]
+                items.append(MultiModalKwargsItem.from_elems(elems))
+
+        return MultiModalKwargs.from_items(items)
+
+    @staticmethod
+    def from_items(items: Sequence[MultiModalKwargsItem]):
+        """Construct a new :class:`MultiModalKwargs` from multiple items."""
+        elems_by_key = defaultdict[str, list[MultiModalFieldElem]](list)
+        for item in items:
+            for key, elem in item.items():
+                elems_by_key[key].append(elem)
+
+        data = {
+            key: elems[0].field.reduce_data(elems)
+            for key, elems in elems_by_key.items() if len(elems) > 0
+        }
+
+        return MultiModalKwargs(data, items=items)
+
+    def __init__(
+        self,
+        data: Mapping[str, NestedTensors],
+        *,
+        items: Optional[Sequence[MultiModalKwargsItem]] = None,
+    ) -> None:
+        super().__init__(data)
+
+        items_by_modality = full_groupby(items or [], key=lambda x: x.modality)
+        self._items_by_modality = dict(items_by_modality)
+
+    @property
+    def modalities(self):
+        return self._items_by_modality.keys()
+
+    @staticmethod
+    def _try_stack(nested_tensors: NestedTensors) -> NestedTensors:
+        """
+        Stack the inner dimensions that have the same shape in
+        a nested list of tensors.
+
+        Thus, a dimension represented by a list means that the inner
+        dimensions are different for each element along that dimension.
+        """
+        if isinstance(nested_tensors, torch.Tensor):
+            return nested_tensors
+
+        # TODO: Remove these once all models have been migrated
+        if isinstance(nested_tensors, np.ndarray):
+            return torch.from_numpy(nested_tensors)
+        if isinstance(nested_tensors, (int, float)):
+            return torch.tensor(nested_tensors)
+
+        # Backport guard: only lists/tuples are traversable nesting structures.
+        # Any other container (dict / UserDict such as a MultiModalKwargsItem,
+        # or a bare str) cannot be stacked; returning it unchanged prevents the
+        # recursion below from iterating non-list containers (e.g. dict keys or
+        # string characters) and blowing the stack via infinite self-recursion.
+        if not isinstance(nested_tensors, (list, tuple)):
+            return nested_tensors
+
+        stacked = [MultiModalKwargs._try_stack(t) for t in nested_tensors]
+        if not is_list_of(stacked, torch.Tensor, check="all"):
+            # Only tensors (not lists) can be stacked.
+            return stacked
+
+        tensors_ = cast(list[torch.Tensor], stacked)
+        if len(tensors_) == 1:
+            # An optimization when `tensors_` contains only one tensor:
+            # - produce exactly same result as `torch.stack(tensors_)`
+            # - will achieve zero-copy if the tensor is contiguous
+            return tensors_[0].unsqueeze(0).contiguous()
+
+        if any(t.shape != tensors_[0].shape for t in tensors_):
+            # The tensors have incompatible shapes and can't be stacked.
+            return tensors_
+
+        return torch.stack(tensors_)
+
+    @staticmethod
+    def batch(inputs_list: list["MultiModalKwargs"]) -> BatchedTensorInputs:
+        """
+        Batch multiple inputs together into a dictionary.
+
+        The resulting dictionary has the same keys as the inputs.
+        If the corresponding value from each input is a tensor and they all
+        share the same shape, the output value is a single batched tensor;
+        otherwise, the output value is a list containing the original value
+        from each input.
+        """
+        if len(inputs_list) == 0:
+            return {}
+
+        # We need to consider the case where each item in the batch
+        # contains different modalities (i.e. different keys).
+        item_lists = defaultdict[str, list[NestedTensors]](list)
+
+        for inputs in inputs_list:
+            for k, v in inputs.items():
+                item_lists[k].append(v)
+
+        # Backport: MultiModalKwargs.batch is a simplified re-implementation that
+        # lost upstream's field-aware reduce_data (MultiModalFlatField /
+        # MultiModalBatchedField). Upstream CONCATENATES two classes of fields
+        # along dim 0 instead of stacking them:
+        #   * flat_from_sizes payload fields (pixel_values, pixel_values_videos,
+        #     image_embeds, video_embeds): each item is [num_items_of_item, feature]
+        #     and the batch must be [total_items, feature]. Stacking would give a
+        #     spurious leading batch dim and break the vision encoder's patch_embed
+        #     (which does `L, C = x.shape` expecting 2D).
+        #   * batched grid_thw fields (image_grid_thw, video_grid_thw): each item is
+        #     [num_items_of_item, 3] (one (t,h,w) row per item) and the batch must be
+        #     [total_items, 3]; _process_image_input asserts grid_thw.ndim == 2.
+        # Everything else keeps the generic stack behaviour.
+        _FLAT_CONCAT_KEYS = {
+            "pixel_values",
+            "pixel_values_videos",
+            "image_embeds",
+            "video_embeds",
+        }
+        batched: BatchedTensorInputs = {}
+        for k, item_list in item_lists.items():
+            if not is_list_of(item_list, torch.Tensor, check="all"):
+                batched[k] = MultiModalKwargs._try_stack(item_list)
+                continue
+            tensors_ = cast(list[torch.Tensor], item_list)
+            is_grid_thw = k.endswith("_grid_thw") and all(
+                t.ndim == 2 and t.shape[-1] == 3 for t in tensors_)
+            is_flat_payload = (k in _FLAT_CONCAT_KEYS
+                               and all(t.ndim == 2 for t in tensors_))
+            if is_grid_thw or is_flat_payload:
+                # Concatenate per-item rows/patches along dim 0.
+                batched[k] = torch.cat(tensors_, dim=0)
+                continue
+            batched[k] = MultiModalKwargs._try_stack(item_list)
+
+        return batched
+
+    @staticmethod
+    def as_kwargs(
+        batched_inputs: BatchedTensorInputs,
+        *,
+        device: torch.types.Device,
+    ) -> BatchedTensorInputs:
+        json_inputs = cast(JSONTree[torch.Tensor], batched_inputs)
+
+        json_mapped = json_map_leaves(
+            lambda x: x.to(device, non_blocking=True),
+            json_inputs,
+        )
+
+        return cast(BatchedTensorInputs, json_mapped)
+
+    def __delitem__(self, key: str) -> None:
+        super().__delitem__(key)
+
+        for items in self._items_by_modality.values():
+            for item in items:
+                item.pop(key, None)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, self.__class__):
+            return False
+        if self._items_by_modality != other._items_by_modality:
+            return False
+
+        ks = self.keys()
+        return (ks == other.keys()
+                and all(nested_tensors_equal(self[k], other[k]) for k in ks))
+
+    def _validate_modality(self, method_name: str, modality: str) -> None:
+        if not self._items_by_modality:
+            raise RuntimeError(
+                f"`{method_name}` is not supported when "
+                "MultiModalKwargs is not initialized with `items`")
+
+        if modality not in self._items_by_modality:
+            available_modalities = set(self._items_by_modality.keys())
+            raise KeyError(f"Modality {modality!r} not found. "
+                           f"Available modalities: {available_modalities}")
+
+    def get_item_count(self, modality: str) -> int:
+        """Get the number of items belonging to a modality."""
+        self._validate_modality("get_item_count", modality)
+        return len(self._items_by_modality[modality])
+
+    def get_item(self, modality: str, item_index: int) -> MultiModalKwargsItem:
+        """
+        Get the keyword arguments corresponding to an item identified by
+        its modality and index.
+        """
+        self._validate_modality("get_item", modality)
+        return self._items_by_modality[modality][item_index]
+
+    def get_items(self, modality: str) -> Sequence[MultiModalKwargsItem]:
+        """
+        Get the keyword arguments corresponding to each item belonging to
+        a modality.
+        """
+        self._validate_modality("get_items", modality)
+        return self._items_by_modality[modality]
+
+
+MultiModalPlaceholderDict = Mapping[str, Sequence[PlaceholderRange]]
+"""
+A dictionary containing placeholder ranges for each modality.
+"""
+
+
+class MultiModalInputs(TypedDict):
+    """
+    Represents the outputs of
+    :class:`vllm.multimodal.processing.BaseMultiModalProcessor`,
+    ready to be passed to vLLM internals.
+    """
+
+    type: Literal["multimodal"]
+    """The type of inputs."""
+
+    prompt: str
+    """The processed prompt text."""
+
+    prompt_token_ids: list[int]
+    """The processed token IDs which includes placeholder tokens."""
+
+    token_type_ids: NotRequired[list[int]]
+    """The token type IDs of the prompt."""
+
+    mm_kwargs: MultiModalKwargs
+    """Keyword arguments to be directly passed to the model after batching."""
+
+    mm_hashes: Optional["MultiModalHashDict"]
+    """The hashes of the multi-modal data."""
+
+    mm_placeholders: MultiModalPlaceholderDict
+    """
+    For each modality, information about the placeholder tokens in
+    :code:`prompt_token_ids`.
+    """
+
+
+class MultiModalEncDecInputs(MultiModalInputs):
+    """
+    Represents the outputs of :class:`vllm.multimodal.EncDecMultiModalProcessor`
+    ready to be passed to vLLM internals.
+    """
+
+    encoder_prompt: str
+    """The processed encoder prompt text."""
+
+    encoder_prompt_token_ids: list[int]
+    """The processed token IDs of the encoder prompt."""
+
+    encoder_token_type_ids: NotRequired[list[int]]
+    """The token type IDs of the encoder prompt."""
+
+
+# === Minimal multimodal stubs for Qwen3.5 compatibility ===
+from dataclasses import dataclass
+from typing import Optional, Sequence
+
+@dataclass
+class MultiModalFeatureSpec:
+    """Minimal stub for multimodal feature specification."""
+    data: Optional["MultiModalKwargsItem"] = None
+    identifier: Optional[str] = None
+    position: Optional[list[int]] = None
+
+class MultiModalKwargsItems(UserDict[str, Sequence[MultiModalKwargsItem]]):
+    """Backport: a dictionary of processed multi-modal inputs grouped by modality.
+
+    Ported from upstream vLLM (vllm/multimodal/inputs.py). Each modality maps to
+    the list of per-item keyword-argument dicts produced by the HF processor, so
+    items can be cached / batched individually. This replaces the earlier minimal
+    stub that lacked ``from_hf_inputs`` (called by the processing path).
+    """
+
+    def get_items(self, modality: str) -> Sequence[MultiModalKwargsItem]:
+        """Get the keyword arguments corresponding to each item belonging to a modality."""
+        if modality not in self:
+            raise KeyError(f"Modality {modality!r} not found. Available modalities: {set(self.keys())}")
+        return self[modality]
+
+    @staticmethod
+    def from_hf_inputs(
+        hf_inputs: BatchFeature,
+        config_by_key: Mapping[str, MultiModalFieldConfig],
+    ) -> "MultiModalKwargsItems":
         # NOTE: This skips fields in `hf_inputs` that are not in `config_by_key`
         # We assume that those fields are not used in vLLM
         elems_by_key = dict[str, Sequence[MultiModalFieldElem]]()
@@ -1013,65 +945,27 @@ class MultiModalKwargsItems(UserDict[str, Sequence[_I]]):
 
         return MultiModalKwargsItems(items_by_modality)
 
-    def __getitem__(self, modality: str) -> Sequence[_I]:
-        if modality not in self:
+    def __getitem__(self, key: str) -> Sequence[MultiModalKwargsItem]:
+        if key not in self:
             raise KeyError(
-                f"Modality {modality!r} not found. "
+                f"Modality {key!r} not found. "
                 f"Available modalities: {set(self.keys())}"
             )
 
-        return super().__getitem__(modality)  # type: ignore[return-value]
+        return super().__getitem__(key)
 
-    def require_data(self) -> "MultiModalKwargsItems[MultiModalKwargsItem]":
+    def require_data(self) -> "MultiModalKwargsItems":
         for modality, items in self.items():
             for i, item in enumerate(items):
                 if item is None:
                     raise RuntimeError(f"Found empty mm_items[{modality}][{i}]")
 
-        return self  # type: ignore[return-value]
-
-    def get_data(
-        self,
-        *,
-        device: torch.types.Device = None,
-        pin_memory: bool = False,
-    ) -> BatchedTensorInputs:
-        """Construct a dictionary of keyword arguments to pass to the model."""
-        from .utils import group_and_batch_mm_items
-
-        items_by_modality = self.require_data()
-        batches_by_modality = {
-            modality: [
-                data
-                for _, data in group_and_batch_mm_items(
-                    items,
-                    device=device,
-                    pin_memory=pin_memory,
-                )
-            ]
-            for modality, items in items_by_modality.items()
-            if len(items) > 0
-        }
-
-        out_data: BatchedTensorInputs = {}
-        for _, batches in batches_by_modality.items():
-            if len(batches) != 1:
-                num_batches_by_modality = {
-                    modality: len(batches)
-                    for modality, batches in batches_by_modality.items()
-                }
-
-                raise RuntimeError(
-                    f"Some modalities cannot be merged into a single batch "
-                    f"({num_batches_by_modality=})"
-                )
-
-            out_data.update(batches[0])
-
-        return out_data
+        return self
 
 
-MultiModalKwargsOptionalItems: TypeAlias = (
-    MultiModalKwargsItems[MultiModalKwargsItem]
-    | MultiModalKwargsItems[MultiModalKwargsItem | None]
-)
+
+# Additional multimodal type aliases for Qwen3.5 compatibility
+MultiModalHashes = dict[str, list[str]]
+MultiModalUUIDDict = dict[str, str]
+MultiModalKwargsOptionalItems = dict[str, "MultiModalKwargsItem | None"]
+

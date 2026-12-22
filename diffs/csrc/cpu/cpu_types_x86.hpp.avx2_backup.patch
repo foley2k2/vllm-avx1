@@ -1,0 +1,13 @@
+--- /home/jarvis/vllm/csrc/cpu/cpu_types_x86.hpp	2026-12-12 15:17:52.876998204 -0600
++++ /home/jarvis/vllm-avx1/csrc/cpu/cpu_types_x86.hpp.avx2_backup	2026-12-12 15:46:16.351773416 -0600
+@@ -7,8 +7,8 @@
+ #include <sleef.h>
+ #include <torch/all.h>
+ 
+-#ifndef __AVX2__
+-static_assert(false, "AVX2 must be supported for the current implementation.");
++#ifdef __AVX2__
++static_assert(true, "AVX2 is supported for the current implementation.");
+ #endif
+ 
+ namespace vec_op {
